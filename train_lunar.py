@@ -28,19 +28,23 @@ import einx
 from einops import rearrange, repeat
 
 from env_ssl_wrapper import ActionChunkWrapper, evaluate_actor
+from lunar_utils import BoundsWrapper
 from mean_conc_beta import Beta
 from memmap_replay_buffer import ReplayBuffer
-from survival_rl import HazardCriticCompetitive, compute_first_dwell_time
+from survival_rl import (
+    HazardCriticCompetitive,
+    ExtractionSpec,
+    PolicyExtractor,
+    compute_first_dwell_time
+)
 from torch_einops_utils import cast_tensor, lens_to_mask, tree_map_tensor_to_device
+from torch_einops_utils.shape import size
 from x_mlps_pytorch import MLP
 
 # helpers
 
 def exists(v):
     return v is not None
-
-def default(v, d):
-    return v if exists(v) else (d() if callable(d) else d)
 
 def divisible_by(num, den):
     return (num % den) == 0
@@ -59,7 +63,7 @@ class StatePool:
         self.ptr = self.size = 0
 
     def add(self, x):
-        x = rearrange(cast_tensor(x, device = self.data.device)[..., :self.data.shape[-1]], '... d -> (...) d')
+        x = rearrange(cast_tensor(x, device = self.data.device)[..., :size(self.data, '... [d]')], '... d -> (...) d')
         n = min(len(x), len(self.data))
         idx = (self.ptr + torch.arange(n, device = self.data.device)) % len(self.data)
         self.data[idx] = x[-n:]
@@ -68,7 +72,7 @@ class StatePool:
 
     def sample(self, n):
         if self.size == 0:
-            return self.data.new_zeros(n, self.data.shape[-1])
+            return self.data.new_zeros(n, size(self.data, '... [d]'))
         return self.data[torch.randint(self.size, (n,), device = self.data.device)]
 
 # actor
@@ -80,10 +84,21 @@ class Actor(nn.Module):
         self.net = MLP(dim_state + dim_goal, dim_hidden, dim_hidden, 2 * dim_action * chunk_len, activation = nn.SiLU())
         self.beta = Beta(bounds = (-1., 1.), init_conc = init_conc, detach_entropy_mean = True)
 
-    def dist(self, state, goal):
+    def dist(self, state, goal = None):
+        if not exists(goal):
+            goal = torch.zeros(self.dim_goal, device = state.device)
+
+        if goal.ndim == 1:
+            goal = repeat(goal, 'd -> b d', b = size(state, '[b] ...'))
+
         x = torch.cat((state, goal[..., :self.dim_goal]), dim = -1)
         logits = rearrange(self.net(x), '... (c d p) -> ... c d p', c = self.chunk_len, d = self.dim_action, p = 2)
         return self.beta(logits)
+
+    def forward(self, state, goal = None):
+        dist = self.dist(state, goal)
+        actions = dist.rsample() if self.training else dist.mean  # sample for extraction, mean at eval
+        return rearrange(actions, 'b ... -> b (...)')
 
 # main
 
@@ -109,7 +124,8 @@ def main(
     eps = 0.35, gamma = 0.99,
     lr_actor = 3e-4, lr_critic = 1e-3,
     p_base = 0.40, p_trajectory = 0.40, p_random = 0.10, collect_base_prob = 0.8,
-    bad_prob = 0.0, bad_weight = 0.0, bad_pool_size = 512, bad_reward_threshold = -10.,
+    mode = 'goal',                # goal | crash | both
+    crash_weight = 1.0, crash_lr_scale = 0.1, smoothness_weight = 0.0,
     num_eval_episodes = 10,
     dwell_schedule = ((60, 1), (150, 2), (350, 3), (700, 4), (1100, 6), (1600, 8), (2300, 10), (3500, 12)),
     epsilon_schedule = ((100, 0.25), (400, 0.1), (1500, 0.05), (3500, 0.02)),
@@ -125,6 +141,9 @@ def main(
 
     device = torch.device(device or ('mps' if torch.backends.mps.is_available() else 'cpu'))
 
+    assert mode in ('goal', 'crash', 'both')
+    use_goal, use_crash = mode in ('goal', 'both'), mode in ('crash', 'both')
+
     assert divisible_by(horizon, chunk_len)
     chunk_horizon = horizon // chunk_len
     gamma_chunk = gamma ** chunk_len
@@ -138,23 +157,60 @@ def main(
         num_actions = dim_action * chunk_len,
         pred_time_bins = chunk_horizon,
         dim_event = dim_goal + 1,
-        discount_factor = gamma_chunk
-    ).to(device)
+        discount_factor = gamma_chunk,
+        actor_event_kwarg = 'goal'
+    ).to(device) if use_goal else None
 
-    # separate hazard critic over undesirable goal states - terminal states of crashes
+    # separate state-only hazard critic over crash terminals
 
-    critic_bad = HazardCriticCompetitive(
+    critic_crash = HazardCriticCompetitive(
         dim = dim_hidden,
         depth = depth,
         dim_state = dim_state,
         num_actions = dim_action * chunk_len,
         pred_time_bins = chunk_horizon,
-        dim_event = dim_goal + 1,
-        discount_factor = gamma_chunk
-    ).to(device) if bad_weight > 0. else None
+        discount_factor = gamma_chunk,
+        condition_on_event = False,
+        actor_event_kwarg = 'goal'
+    ).to(device) if use_crash else None
 
-    actor_optim, critic_optim = AdamW(actor.parameters(), lr = lr_actor), AdamW(critic.parameters(), lr = lr_critic)
-    bad_optim = AdamW(critic_bad.parameters(), lr = lr_critic) if exists(critic_bad) else None
+    critic_optim = AdamW(critic.parameters(), lr = lr_critic) if exists(critic) else None
+    crash_optim = AdamW(critic_crash.parameters(), lr = lr_critic) if exists(critic_crash) else None
+
+    specs = []
+
+    if exists(critic):
+        specs.append(ExtractionSpec(critic, negate = False, name = 'goal'))
+
+    if exists(critic_crash):
+        crash_lr = lr_actor if mode == 'crash' else None
+        specs.append(ExtractionSpec(critic_crash, negate = True, name = 'crash', lr = crash_lr, weight = crash_weight))
+
+    if smoothness_weight > 0.:
+        def to_chunk(actions):
+            return rearrange(actions, 'b (c d) -> b c d', c = chunk_len, d = dim_action)
+
+        def smoothness_loss(actions, states, event):
+            if size(actions, 'b [c] d') < 2:
+                return actions.new_zeros(())
+
+            return ((actions[..., 1:, :] - actions[..., :-1, :]) ** 2).mean()
+
+        specs.append(ExtractionSpec(
+            loss_fn = smoothness_loss,
+            action_adapter = to_chunk,
+            weight = smoothness_weight,
+            name = 'smooth'
+        ))
+
+    extractor = PolicyExtractor(
+        actor,
+        specs,
+        actor_event_kwarg = 'goal',
+        base_lr = lr_actor,
+        avoid_lr_scale = crash_lr_scale,
+        max_grad_norm = max_grad_norm
+    )
 
     log_alpha = nn.Parameter(torch.tensor(log(init_alpha), device = device))
     alpha_optim = AdamW([log_alpha], lr = lr_actor)
@@ -164,23 +220,33 @@ def main(
         temp_dir.name,
         max_episodes = replay_buffer_size,
         max_timesteps = chunk_horizon,
-        fields = dict(obs = ('float', dim_state), action = ('float', dim_action * chunk_len), next_obs = ('float', dim_state), failed = ('float', 1)),
+        fields = dict(obs = ('float', dim_state), action = ('float', dim_action * chunk_len), next_obs = ('float', dim_state), crashed = ('float', 1)),
         circular = True,
         overwrite = True
     )
 
-    envs = [ActionChunkWrapper(gym.make('LunarLanderContinuous-v3'), chunk_len = chunk_len, reward_mode = 'chunk') for _ in range(num_envs)]
-    eval_env = ActionChunkWrapper(gym.make('LunarLanderContinuous-v3', render_mode = 'rgb_array'), chunk_len = chunk_len, reward_mode = 'chunk')
+    def make_env(**kwargs):
+        env = gym.make('LunarLanderContinuous-v3', **kwargs)
+
+        # bounds are part of the adverse event, so they only apply with a crash critic
+
+        if use_crash:
+            env = BoundsWrapper(env)
+
+        return ActionChunkWrapper(env, chunk_len = chunk_len, reward_mode = 'chunk')
+
+    envs = [make_env() for _ in range(num_envs)]
+    eval_env = make_env(render_mode = 'rgb_array')
 
     base_goal = torch.zeros(dim_goal, device = device)
     state_pool = StatePool(dim = dim_goal, max_size = state_pool_size, device = device)
-    bad_pool = StatePool(dim = dim_goal, max_size = bad_pool_size, device = device)
     stats = dict()
 
     # evaluation
 
     def evaluate(video_path = None, episodes = num_eval_episodes):
-        return evaluate_actor(actor, eval_env, episodes = episodes, max_steps = chunk_horizon, seed = seed, goal = base_goal, video_path = video_path).mean
+        stats = evaluate_actor(actor, eval_env, episodes = episodes, max_steps = chunk_horizon, seed = seed, goal = base_goal, video_path = video_path)
+        return stats.mean, stats.lengths.mean().item()
 
     # collect episodes
 
@@ -219,12 +285,8 @@ def main(
                 t['dwell'] = max(t['dwell'], t['run'])
 
                 next_o, reward, terminated, truncated, info = envs[i].step(act[None])
-                chunk_r = float(np.sum(info.get('chunk_rewards', [reward])))
-
-                # record undesirable goal states - large negative reward states, and crash terminals for the separate critic
-
-                if bad_prob > 0. and chunk_r < bad_reward_threshold:
-                    bad_pool.add(next_o)
+                chunk_rewards = np.asarray(info.get('chunk_rewards', [reward]))
+                chunk_r = float(np.sum(chunk_rewards))
 
                 t['obs'].append(batch[j])
                 t['action'].append(rearrange(act, 'c d -> (c d)'))
@@ -233,17 +295,14 @@ def main(
                 obs[i] = next_o
 
                 if terminated or truncated or len(t['obs']) >= chunk_horizon:
-                    is_failed = bool(terminated and t['score'] <= landed_score_threshold)
+                    is_crash = bool(terminated and chunk_rewards[-1] < 0.)
 
                     buffer.store_episode(
                         obs = np.stack(t['obs']),
                         action = np.stack(t['action']),
                         next_obs = np.stack(t['next_obs']),
-                        failed = np.full((len(t['obs']),), float(is_failed), dtype = np.float32)
+                        crashed = np.full((len(t['obs']),), float(is_crash), dtype = np.float32)
                     )
-
-                    if is_failed and exists(critic_bad):
-                        bad_pool.add(next_o)
 
                     landed += int(terminated and t['score'] > landed_score_threshold)
                     lengths.append(len(t['obs']))
@@ -257,8 +316,8 @@ def main(
 
     # relabel
 
-    def relabel(obs, action, next_obs, lens, dwell):
-        batch, timesteps, _ = obs.shape
+    def relabel(obs, action, next_obs, crashed, lens, dwell):
+        batch, timesteps = size(obs, '[b] ...'), size(obs, 'b [t] d')
         lens = lens.long()
         times = torch.arange(timesteps, device = device)
         positions = obs[..., :dim_goal]
@@ -282,24 +341,11 @@ def main(
         is_trajectory = (coin >= p_base) & (coin < p_base + p_trajectory)
         is_random = (coin >= p_base + p_trajectory) & (coin < p_base + p_trajectory + p_random)
 
-        # mix in undesirable goal states - recorded states that gave rise to a large negative reward
-
-        has_bad = bad_prob > 0. and bad_pool.size > 0
-        is_bad = (torch.rand(batch, timesteps, device = device) < bad_prob) if has_bad else torch.zeros(batch, timesteps, dtype = torch.bool, device = device)
-
-        is_base = is_base & ~is_bad
-        is_trajectory = is_trajectory & ~is_bad
-        is_random = is_random & ~is_bad
-
         is_base_mask, is_traj_mask, is_rand_mask = (rearrange(c, 'b t -> b t 1') for c in (is_base, is_trajectory, is_random))
 
         goal = torch.where(is_base_mask, base_goal,
                torch.where(is_traj_mask, trajectory_goal,
                torch.where(is_rand_mask, random_goal, positions)))
-
-        if has_bad:
-            bad_goal = bad_pool.sample(batch * timesteps).view(batch, timesteps, dim_goal)
-            goal = torch.where(rearrange(is_bad, 'b t -> b t 1'), bad_goal, goal)
 
         dwell_steps = torch.where(is_base, dwell, trajectory_dwell)
 
@@ -309,83 +355,73 @@ def main(
         reached = reach_index >= 0
         stats['event_rate'] = (reached & valid).float().sum().item() / valid.sum().clamp(min = 1).item()
         stats['hit_time'] = reach_index[reached & valid].float().mean().item() if (reached & valid).any() else -1.
-        stats['bad_frac'] = is_bad[valid].float().mean().item()
 
         dwell_feature = torch.where(is_base_mask, dwell / k_max, trajectory_dwell / k_max)
         event = torch.cat((goal, dwell_feature), dim = -1)
 
-        return tuple(t[valid] for t in (obs, action, event, reach_index, cutoff, is_bad))
+        # crash critic labels - time to the adverse terminal, censored otherwise
 
-    # relabel undesirable goal states for the separate critic - crashed episodes query their own terminal state, everything else a sampled bad state
-
-    def relabel_bad(obs, next_obs, failed, lens):
-        batch, timesteps, _ = obs.shape
-        lens = lens.long()
-        times = torch.arange(timesteps, device = device)
-        failed_ep = failed.reshape(batch, timesteps, -1)[:, 0, 0] > 0.5
-
-        last = (lens - 1).clamp(min = 0)
-        terminal = einx.get_at('b [t] d, b -> b d', next_obs[..., :dim_goal], last)
-        sampled = bad_pool.sample(batch * timesteps).view(batch, timesteps, dim_goal)
-        bad_goal = torch.where(failed_ep[:, None, None], terminal[:, None].expand(-1, timesteps, -1), sampled)
-
+        crashed_ep = rearrange(crashed, 'b t 1 -> b t')[:, 0] > 0.5
         remaining = (lens - 1)[:, None] - times
-        bad_reach = torch.where(failed_ep[:, None], remaining, -torch.ones_like(remaining))
-        bad_cutoff = lens[:, None] - times
+        crash_reach = torch.where(crashed_ep[:, None], remaining, -torch.ones_like(remaining))
+        crash_cutoff = lens[:, None] - times
 
-        bad_event = torch.cat((bad_goal, torch.zeros(batch, timesteps, 1, device = device)), dim = -1)
-
-        valid = lens_to_mask(lens, timesteps)
-        return tuple(t[valid] for t in (bad_event, bad_reach, bad_cutoff))
+        return tuple(t[valid] for t in (obs, action, event, reach_index, cutoff, crash_reach, crash_cutoff))
 
     # update
 
-    def update(obs, action, next_obs, failed, lens, dwell, target_entropy):
-        obs, action, next_obs, failed, lens = tree_map_tensor_to_device((obs, action, next_obs, failed, lens), device)
-        states, actions, events, reach_index, cutoff, is_bad = relabel(obs, action, next_obs, lens, dwell)
+    def entropy_fn(actor, states, event):
+        return actor.dist(states, event).entropy().sum(dim = (-1, -2))
 
-        critic_loss = critic(states, actions, events, reach_event_index = reach_index, horizon_cutoff = cutoff)
-        critic_loss.backward()
-        nn.utils.clip_grad_norm_(critic.parameters(), max_grad_norm)
-        critic_optim.step()
-        critic_optim.zero_grad()
+    def update(obs, action, next_obs, crashed, lens, dwell, target_entropy):
+        obs, action, next_obs, crashed, lens = tree_map_tensor_to_device((obs, action, next_obs, crashed, lens), device)
+        states, actions, events, reach_index, cutoff, crash_reach, crash_cutoff = relabel(obs, action, next_obs, crashed, lens, dwell)
 
-        if exists(critic_bad):
-            bad_events, bad_reach, bad_cutoff = relabel_bad(obs, next_obs, failed, lens)
-            bad_loss = critic_bad(states, actions, bad_events, reach_event_index = bad_reach, horizon_cutoff = bad_cutoff)
-            bad_loss.backward()
-            nn.utils.clip_grad_norm_(critic_bad.parameters(), max_grad_norm)
-            bad_optim.step()
-            bad_optim.zero_grad()
+        critic_loss = None
 
-        dist = actor.dist(states, events)
-        actions_flat = rearrange(dist.rsample(), 'b ... -> b (...)')
-        values = critic(states, actions_flat, events, return_values = True)
+        if exists(critic):
+            critic_loss = critic(states, actions, events, reach_event_index = reach_index, horizon_cutoff = cutoff)
+            critic_loss.backward()
+            nn.utils.clip_grad_norm_(critic.parameters(), max_grad_norm)
+            critic_optim.step()
+            critic_optim.zero_grad()
+
+        crash_loss = None
+
+        if exists(critic_crash):
+            crash_loss = critic_crash(states, actions, reach_event_index = crash_reach.long(), horizon_cutoff = crash_cutoff.long())
+            crash_loss.backward()
+            nn.utils.clip_grad_norm_(critic_crash.parameters(), max_grad_norm)
+            crash_optim.step()
+            crash_optim.zero_grad()
+
+        # crash-only extraction keeps the actor's goal context fixed, so eval matches train
+
+        actor_event = base_goal if mode == 'crash' else events
+
+        dist = actor.dist(states, actor_event)
         entropy = dist.entropy().sum(dim = (-1, -2))
-
         alpha = log_alpha.exp()
 
-        # maximize the time-to-goal value, minimize the time-to-bad-value by flipping its sign
+        mean_chunk = dist.mean
+        stats['mean_jerk'] = 0.
 
-        value_sign = torch.where(is_bad, 1., -1.)
-        actor_loss = (value_sign * values - alpha.detach() * entropy).mean()
+        if chunk_len > 1:
+            stats['mean_jerk'] = ((mean_chunk[..., 1:, :] - mean_chunk[..., :-1, :]) ** 2).mean().item()
 
-        if exists(critic_bad):
-            bad_values = critic_bad(states, actions_flat, bad_events, return_values = True)
-            actor_loss = actor_loss + bad_weight * bad_values.mean()
-            stats['v_bad'] = bad_values.mean().item()
+        actor_losses = extractor.step(
+            states,
+            event = actor_event,
+            entropy_coef = alpha.detach(),
+            entropy_fn = entropy_fn
+        )
 
-        actor_loss.backward()
+        # clear critic grads induced by extraction
 
-        # clear critic grads induced by the actor loss, else the next critic step applies them
-
-        critic_optim.zero_grad()
-        if exists(critic_bad):
-            bad_optim.zero_grad()
-
-        nn.utils.clip_grad_norm_(actor.parameters(), max_grad_norm)
-        actor_optim.step()
-        actor_optim.zero_grad()
+        if exists(critic_optim):
+            critic_optim.zero_grad()
+        if exists(crash_optim):
+            crash_optim.zero_grad()
 
         alpha_loss = (alpha * (entropy.detach() - target_entropy)).mean()
         alpha_loss.backward()
@@ -397,29 +433,40 @@ def main(
         stats['alpha'] = alpha.item()
         stats['entropy'] = entropy.mean().item()
 
-        return critic_loss.item(), values.mean().item()
+        return critic_loss.item() if exists(critic_loss) else 0., crash_loss.item() if exists(crash_loss) else 0., actor_losses
 
     start_iteration, best_score = 1, -float('inf')
     video_dir, ckpt_path = Path(video_dir), Path(checkpoint_file)
     video_dir.mkdir(parents = True, exist_ok = True)
 
     def save_checkpoint(path):
-        torch.save(dict(actor = actor.state_dict(), critic = critic.state_dict(), critic_bad = critic_bad.state_dict() if exists(critic_bad) else None, log_alpha = log_alpha, iteration = iteration, best_score = best_score), path)
+        torch.save(dict(
+            actor = actor.state_dict(),
+            critic = critic.state_dict() if exists(critic) else None,
+            critic_crash = critic_crash.state_dict() if exists(critic_crash) else None,
+            log_alpha = log_alpha,
+            iteration = iteration,
+            best_score = best_score
+        ), path)
 
     if resume and ckpt_path.exists():
         ckpt = torch.load(ckpt_path, map_location = device)
         actor.load_state_dict(ckpt['actor'])
-        critic.load_state_dict(ckpt['critic'])
 
-        if exists(critic_bad) and exists(ckpt.get('critic_bad')):
-            critic_bad.load_state_dict(ckpt['critic_bad'])
+        if exists(critic) and exists(ckpt.get('critic')):
+            critic.load_state_dict(ckpt['critic'])
+
+        if exists(critic_crash) and exists(ckpt.get('critic_crash')):
+            critic_crash.load_state_dict(ckpt['critic_crash'])
 
         log_alpha.data.copy_(ckpt['log_alpha'].data)
         start_iteration, best_score = ckpt.get('iteration', 0) + 1, ckpt.get('best_score', -float('inf'))
         print(f'resumed from {checkpoint_file} at {start_iteration} (best: {best_score:.1f})')
 
-    score = evaluate()
-    print(f'initial eval {score:.1f}', flush = True)
+    target_length = horizon * 0.9
+    eval_return, eval_length = evaluate()
+    score = eval_length if mode == 'crash' else eval_return
+    print(f'mode {mode} | initial eval | return {eval_return:.1f} | length {eval_length:.0f}', flush = True)
 
     for iteration in range(start_iteration, iterations + 1):
         dwell = schedule_value(dwell_schedule, iteration)
@@ -428,35 +475,53 @@ def main(
 
         collect(epsilon, warmup = iteration <= warmup)
 
-        loader = buffer.dataloader(batch_size = batch_episodes, to_named_tuple = ('obs', 'action', 'next_obs', 'failed', '_lens'), shuffle = True)
-        losses = [update(batch.obs, batch.action, batch.next_obs, batch.failed, batch.lens, dwell, target_entropy) for _, batch in zip(range(grad_steps), loader)]
+        loader = buffer.dataloader(batch_size = batch_episodes, to_named_tuple = ('obs', 'action', 'next_obs', 'crashed', '_lens'), shuffle = True)
+        losses = [update(batch.obs, batch.action, batch.next_obs, batch.crashed, batch.lens, dwell, target_entropy) for _, batch in zip(range(grad_steps), loader)]
 
         if divisible_by(iteration, eval_every) or iteration == iterations:
             save_video = record_video and (divisible_by(iteration, video_every) or iteration == iterations)
             video_path = f'{video_dir}/eval_iter_{iteration:04d}.mp4' if save_video else None
-            score = evaluate(video_path = video_path)
+            eval_return, eval_length = evaluate(video_path = video_path)
+            score = eval_length if mode == 'crash' else eval_return
 
-            critic_loss, mean_val = np.mean(losses, axis = 0)
-            print(f'iteration {iteration:4d} | dwell {dwell:2d} | achieved {stats["achieved"]:.1f} | critic {critic_loss:.4f} | val {mean_val:.2f} | alpha {stats["alpha"]:.3f} | ent {stats["entropy"]:.2f} | bad {stats.get("bad_frac", 0.):.2f} | vb {stats.get("v_bad", 0.):6.1f} | coll ret {stats["collect_return"]:.1f} | len {stats["collect_len"]:.0f} | landed {stats["landed"]:2d} | ev {stats["event_rate"]:.3f} | hit {stats["hit_time"]:.1f} | eval return {score:.1f}', flush = True)
+            critic_loss = np.mean([loss[0] for loss in losses])
+            crash_loss = np.mean([loss[1] for loss in losses])
+            goal_actor = np.mean([loss[2].get('goal', 0.) for loss in losses])
+            crash_actor = np.mean([loss[2].get('crash', 0.) for loss in losses])
+            smooth_actor = np.mean([loss[2].get('smooth', 0.) for loss in losses])
+
+            print(
+                f'iteration {iteration:4d} | mode {mode:5s} | dwell {dwell:2d} | achieved {stats["achieved"]:.1f} | '
+                f'critic {critic_loss:.4f} | crash {crash_loss:.4f} | goal actor {goal_actor:7.2f} | crash actor {crash_actor:7.2f} | '
+                f'smooth {smooth_actor:.4f} | jerk {stats["mean_jerk"]:.4f} | '
+                f'alpha {stats["alpha"]:.3f} | ent {stats["entropy"]:.2f} | coll ret {stats["collect_return"]:.1f} | '
+                f'len {stats["collect_len"]:.0f} | landed {stats["landed"]:2d} | ev {stats["event_rate"]:.3f} | '
+                f'hit {stats["hit_time"]:.1f} | eval return {eval_return:.1f} | eval len {eval_length:.0f}',
+                flush = True
+            )
 
             if score > best_score:
                 best_score = score
                 save_checkpoint('lunar_best.pt')
                 if record_video:
-                    evaluate(video_path = f'{video_dir}/best_landing.mp4', episodes = 1)
+                    evaluate(video_path = f'{video_dir}/best_{mode}.mp4', episodes = 1)
 
             if divisible_by(iteration, checkpoint_every):
                 save_checkpoint(checkpoint_file)
 
-            if score >= target_return:
+            if score >= (target_length if mode == 'crash' else target_return):
                 break
 
     for env in (*envs, eval_env):
         env.close()
     temp_dir.cleanup()
 
-    assert score >= target_return, f'expected lunar lander to land, final eval return: {score:.1f}'
-    print(f'lunar lander landed with survival RL (eval return: {score:.1f})')
+    if mode == 'crash':
+        assert eval_length >= target_length, f'expected long episodes, final eval length: {eval_length:.1f}'
+        print(f'crash avoidance survived with survival RL (eval length: {eval_length:.1f})')
+    else:
+        assert eval_return >= target_return, f'expected lunar lander to land, final eval return: {eval_return:.1f}'
+        print(f'lunar lander landed with survival RL (eval return: {eval_return:.1f})')
 
 if __name__ == '__main__':
     import fire

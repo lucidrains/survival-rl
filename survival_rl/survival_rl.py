@@ -23,11 +23,17 @@ from torch_einops_utils import (
     reverse_cumsum,
     safe_cat
 )
+from torch_einops_utils.shape import size
 
 from x_mlps_pytorch import (
     MLP,
     ResidualNormedMLP,
     AttnResidualNormedMLP
+)
+
+from survival_rl.extraction import (
+    DEFAULT_EVENT_KWARGS,
+    extract_policy as extract_policy_from
 )
 
 # helpers
@@ -58,7 +64,7 @@ def soft_target_nll(logits, target_probs):
 # shift event times right by steps, folding the overflow past the horizon into the tail bucket
 
 def shift_event_probs(probs, steps):
-    num_bins = probs.shape[-1] - 1
+    num_bins = size(probs, '... [h]') - 1
 
     steps = torch.as_tensor(steps, device = probs.device)
     indices = einx.add('h, ... -> ... h', torch.arange(num_bins, device = probs.device), -steps)
@@ -93,7 +99,7 @@ def compute_first_dwell_time(
         next_states = states[..., 1:, :]
 
     device = goal.device
-    num_queries, num_steps = goal.shape[-2], next_states.shape[-2]
+    num_queries, num_steps = size(goal, '... q d -> q'), size(next_states, '... t d -> t')
 
     # whether each post-action state lies within eps of each goal
 
@@ -231,7 +237,7 @@ def separation_loss(phi, psi, goal, reach_event_index, horizon_cutoff, kappa, ho
 
     own = (margin - safe_distance(phi, psi)).clamp(min = 0.)
 
-    batch = phi.shape[0]
+    batch = size(phi, '[b] ...')
     index = torch.arange(batch, device = phi.device)
     mismatched = index[:, None] != index[None, :]
 
@@ -277,7 +283,9 @@ class HazardCritic(Module):
         dim_event_encoded = None,
         encode_event = True,
         event_encoder = None,
-        actor_event_kwarg = 'event',
+        actor_event_kwarg = DEFAULT_EVENT_KWARGS,
+        actor_signature_fn = None,
+        condition_on_event = True,
         attn_residual = True,
         discount_factor = 0.99,
         temporal_geometry = False,
@@ -291,8 +299,19 @@ class HazardCritic(Module):
         super().__init__()
 
         self.actor_event_kwarg = actor_event_kwarg
+        self.actor_signature_fn = actor_signature_fn
+        self.condition_on_event = condition_on_event
 
         temporal_geometry = temporal_geometry or time_loss_weight > 0. or separation_loss_weight > 0.
+
+        if not condition_on_event and temporal_geometry:
+            raise ValueError('temporal geometry requires an event-conditioned critic')
+
+        if not condition_on_event and exists(event_encoder):
+            raise ValueError('event encoder requires an event-conditioned critic')
+
+        if not condition_on_event and predict_already_reached:
+            raise ValueError('already-reached prediction requires an event-conditioned critic')
 
         self.temporal_geometry = temporal_geometry
         self.has_time_loss = time_loss_weight > 0.
@@ -305,17 +324,19 @@ class HazardCritic(Module):
 
         mlp_klass = AttnResidualNormedMLP if attn_residual else ResidualNormedMLP
 
-        dim_event = default(dim_event, dim_state)
         dim_action = default(dim_action, dim // 2)
 
         self.action_encoder = MLP(num_actions, dim_action, dim_action)
 
         # encode event / goal before film, rather than a linear projection
 
-        if exists(event_encoder):
-            encode_event = True
-        elif encode_event or temporal_geometry:
-            event_encoder = MLP(dim_event, dim, dim, activation = SiLU())
+        if condition_on_event:
+            dim_event = default(dim_event, dim_state)
+
+            if exists(event_encoder):
+                encode_event = True
+            elif encode_event or temporal_geometry:
+                event_encoder = MLP(dim_event, dim, dim, activation = SiLU())
 
         if temporal_geometry:
             self.temporal = TemporalGeometry(
@@ -332,11 +353,15 @@ class HazardCritic(Module):
             mlp_kwargs = dict(
                 dim_in = dim_state + dim_action,
                 dim = dim,
-                depth = depth,
-                film = True,
-                cond_dim = default(dim_event_encoded, dim if encode_event else dim_event),
-                cond_encoder = event_encoder
+                depth = depth
             )
+
+            if condition_on_event:
+                mlp_kwargs.update(
+                    film = True,
+                    cond_dim = default(dim_event_encoded, dim if encode_event else dim_event),
+                    cond_encoder = event_encoder
+                )
 
             if not attn_residual:
                 mlp_kwargs['residual_every'] = next(e for e in (4, 3, 2, 1) if depth % e == 0)
@@ -358,28 +383,17 @@ class HazardCritic(Module):
 
         self.register_buffer('log_discounts', torch.arange(pred_time_bins) * log(discount_factor))
 
-    def extract_policy(
-        self,
-        actor: Module,
-        state,
-        event,
-        negate = False
-    ):
-        actions = actor(state, **{self.actor_event_kwarg: event})
-        values = self.forward(state, actions, event, return_values = True)
+    def extract_policy(self, actor, state, event = None, negate = False):
+        return extract_policy_from(self, actor, state, event, negate)
 
-        # negate for avoiding an adverse event
-
-        return -values if negate else values
-
-    def goal_reached(self, state, event):
-        return self.already_reached_fn(state, event) if exists(self.already_reached_fn) else None
+    def goal_reached(self, state, event = None):
+        return self.already_reached_fn(state, event) if self.condition_on_event and exists(self.already_reached_fn) else None
 
     def forward(
         self,
         state,
         actions,
-        event,
+        event = None,
         reach_event_index = None, # -1 or >= horizon_cutoff treated as right-censored
         horizon_cutoff = None,
         already_reached = None,
@@ -390,6 +404,11 @@ class HazardCritic(Module):
         bootstrap_critic = None,  # target critic for the shifted event pmf, defaults to self
         return_losses = False
     ):
+        if self.condition_on_event:
+            assert exists(event), 'event must be passed to an event-conditioned hazard critic'
+        else:
+            event = None
+
         horizon_cutoff = default(horizon_cutoff, self.num_time_bins)
 
         # encode actions, embed with deep mlp and predict bins
@@ -403,7 +422,7 @@ class HazardCritic(Module):
         if self.temporal_geometry:
             time_bin_logits, phi, psi, distance, logit0 = self.temporal(state, encoded_action, event)
         else:
-            embed = self.mlp((state, encoded_action), cond = event)
+            embed = self.mlp((state, encoded_action), cond = event) if self.condition_on_event else self.mlp((state, encoded_action))
             time_bin_logits = self.pred_time_bins(embed)
             logit0 = self.pred_already_reached(embed).squeeze(-1) if exists(self.pred_already_reached) else None
 

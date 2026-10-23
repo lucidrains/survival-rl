@@ -3,6 +3,7 @@ param = pytest.mark.parametrize
 
 import torch
 from torch.nn import Module, Linear
+from einops import repeat
 
 from x_mlps_pytorch import MLP
 from survival_rl import (
@@ -31,6 +32,14 @@ class CondActor(Module):
 
     def forward(self, state, cond):
         return self.mlp((state, cond))
+
+class StateActor(Module):
+    def __init__(self):
+        super().__init__()
+        self.mlp = MLP(4, 16, 16, 7)
+
+    def forward(self, state):
+        return self.mlp(state)
 
 # helpers
 
@@ -149,7 +158,7 @@ def test_bootstrap_e2e(critic_klass):
 
     state = torch.randn(3, 4)
     action = torch.randn(3, 7)
-    event = torch.randn(1, 4).repeat(3, 1)
+    event = repeat(torch.randn(4), 'd -> b d', b = 3)
 
     reach_event_index = torch.tensor([1, 2, -1])
 
@@ -163,8 +172,8 @@ def test_bootstrap_e2e(critic_klass):
             action,
             event,
             reach_event_index = reach_event_index,
-            bootstrap_state = state[:1].expand(3, -1),
-            bootstrap_action = action[:1].expand(3, -1),
+            bootstrap_state = repeat(state[:1], '1 d -> b d', b = 3),
+            bootstrap_action = repeat(action[:1], '1 d -> b d', b = 3),
             bootstrap_steps = torch.tensor([0, 0, 1])
         )
         loss.backward()
@@ -265,6 +274,65 @@ def test_actor_learning(critic_klass, actor_event_kwarg, actor_klass, negate):
 
     assert after > before
 
+@param('critic_klass', (HazardCritic, HazardCriticCompetitive))
+@param('negate', (False, True))
+def test_actor_learning_without_event(critic_klass, negate):
+    torch.manual_seed(0)
+
+    critic = critic_klass(
+        dim = 16,
+        depth = 2,
+        dim_state = 4,
+        num_actions = 7,
+        pred_time_bins = 4,
+        condition_on_event = False
+    )
+
+    actor = StateActor()
+
+    optim = torch.optim.Adam(actor.parameters(), lr = 1e-2)
+
+    state = torch.randn(2, 4)
+
+    before = critic.extract_policy(actor, state, negate = negate).mean().item()
+
+    for _ in range(20):
+        optim.zero_grad()
+        values = critic.extract_policy(actor, state, negate = negate).mean()
+        (-values).backward()
+        optim.step()
+
+    after = critic.extract_policy(actor, state, negate = negate).mean().item()
+
+    assert after > before
+
+@param('critic_klass', (HazardCritic, HazardCriticCompetitive))
+def test_state_critic_can_shape_goal_actor(critic_klass):
+    torch.manual_seed(0)
+
+    # the critic never sees the goal, but the goal-conditioned actor still does
+
+    critic = critic_klass(
+        dim = 16,
+        depth = 2,
+        dim_state = 4,
+        num_actions = 7,
+        pred_time_bins = 4,
+        condition_on_event = False,
+        actor_event_kwarg = 'event'
+    )
+
+    actor = Actor()
+
+    state = torch.randn(2, 4)
+    event = torch.randn(2, 4)
+
+    values = critic.extract_policy(actor, state, event, negate = True)
+    (-values.mean()).backward()
+
+    assert values.shape == (2,)
+    assert all(p.grad is not None for p in actor.parameters())
+
 def test_compute_first_dwell_time():
     goal = torch.tensor([[[1., 0.]]])
     next_states = torch.tensor([[[0., 0.], [1., 0.], [1., 0.], [0., 0.]]])
@@ -286,7 +354,7 @@ def test_compute_first_dwell_time():
 
     # batched multi-query
 
-    goals = torch.tensor([1., 0.]).expand(2, 4, 2)
+    goals = repeat(torch.tensor([1., 0.]), 'd -> b q d', b = 2, q = 4)
 
     next_states = torch.tensor([
         [[0., 0.], [1., 0.], [0., 0.], [1., 0.], [1., 0.], [1., 0.]],
@@ -335,7 +403,7 @@ def test_temporal_distance_loss():
 
 def test_separation_loss():
     phi = torch.zeros(3, 2)
-    psi = torch.tensor([[1., 0.]]).repeat(3, 1)
+    psi = repeat(torch.tensor([[1., 0.]]), '1 d -> b d', b = 3)
     goal = torch.tensor([[0.], [1.], [3.]])
 
     # two censored examples and six mismatched pairs, all at distance 1

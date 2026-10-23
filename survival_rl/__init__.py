@@ -16,3 +16,10 @@ from survival_rl.survival_rl import (
 from survival_rl.hazard_critic_competitive import (
     HazardCriticCompetitive
 )
+
+from survival_rl.extraction import (
+    PolicyExtractor,
+    ExtractionSpec,
+    extract_policy,
+    call_actor
+)
