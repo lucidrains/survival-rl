@@ -71,11 +71,11 @@ class Actor(nn.Module):
 def main(
     seed = 0,
     horizon = 200,
-    num_envs = 16,
+    num_envs = 8,
     batch_episodes = 8,
     grad_steps = 8,
-    iterations = 1000,
-    eval_every = 25,
+    iterations = 600,
+    eval_every = 10,
     warmup = 3,
     target_return = -250.,
     dwell_schedule = ((40, 1), (90, 2), (300, 3), (500, 6), (1000, 10)),
@@ -93,7 +93,13 @@ def main(
     p_random = 0.15,
     collect_base_prob = 0.5,
     competitive = False,
-    chunk_len = 1
+    chunk_len = 2,
+    time_loss_weight = 0.1,
+    separation_loss_weight = 1.,
+    already_reached_eps = None,
+    predict_already_reached = False,
+    already_reached_fn = None,
+    compile = False
 ):
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -108,16 +114,34 @@ def main(
     gamma_chunk = gamma ** chunk_len
 
     actor = Actor(chunk_len = chunk_len).to(device)
-    critic_klass = HazardCriticCompetitive if competitive else HazardCritic
-    critic = critic_klass(
+
+    critic_kwargs = dict(
         dim = 128,
         depth = 2,
         dim_state = 3,
         num_actions = chunk_len,
         pred_time_bins = chunk_horizon,
         dim_event = GOAL_DIM + 1,
-        discount_factor = gamma_chunk
-    ).to(device)
+        discount_factor = gamma_chunk,
+        time_loss_weight = time_loss_weight,
+        separation_loss_weight = separation_loss_weight,
+        separation_goal_eps = eps,
+        separation_goal_dim = GOAL_DIM
+    )
+
+    if competitive:
+        assert not predict_already_reached, 'competitive critic has no onset head'
+        critic = HazardCriticCompetitive(**critic_kwargs, already_reached_fn = already_reached_fn).to(device)
+    else:
+        critic = HazardCritic(
+            **critic_kwargs,
+            predict_already_reached = predict_already_reached,
+            already_reached_fn = already_reached_fn
+        ).to(device)
+
+    if compile:
+        actor = torch.compile(actor)
+        critic = torch.compile(critic)
 
     actor_optim = AdamW(actor.parameters(), lr = lr_actor)
     critic_optim = AdamW(critic.parameters(), lr = lr_critic)
@@ -179,7 +203,14 @@ def main(
                torch.where((coin < p_base + p_future)[..., None], future_goal,
                torch.where((coin < p_base + p_future + p_random)[..., None], random_goal, states)))
 
-        reach_index, cutoff = compute_first_dwell_time(goal[:, :valid], states, eps = eps, dwell_steps = dwell)
+        if predict_already_reached:
+            reach_index, cutoff, already_reached = compute_first_dwell_time(
+                goal[:, :valid], states, eps = eps, dwell_steps = dwell,
+                include_current = True, already_reached_eps = already_reached_eps
+            )
+        else:
+            reach_index, cutoff = compute_first_dwell_time(goal[:, :valid], states, eps = eps, dwell_steps = dwell)
+            already_reached = torch.zeros_like(reach_index, dtype = torch.bool)
 
         dwell_feature = torch.full((batch, valid, 1), dwell / max_dwell, device = device)
         event = torch.cat((goal[:, :valid], dwell_feature), dim = -1)
@@ -189,7 +220,8 @@ def main(
             rearrange(action[:, :valid], 'b t k -> (b t) k'),
             rearrange(event, 'b t d -> (b t) d'),
             reach_index.reshape(-1),
-            cutoff.reshape(-1)
+            cutoff.reshape(-1),
+            already_reached.reshape(-1)
         )
 
     # collect - half of the environments chase the upright equilibrium, the rest chase a random angle
@@ -224,17 +256,20 @@ def main(
 
     def update(obs, action, dwell, target_entropy):
         obs, action = obs.to(device), action.to(device)
-        states, actions, events, reach_index, cutoff = relabel(obs, action, dwell)
+        states, actions, events, reach_index, cutoff, already_reached = relabel(obs, action, dwell)
 
         critic_optim.zero_grad()
-        critic_loss = critic(states, actions, events, reach_event_index = reach_index, horizon_cutoff = cutoff)
+        critic_loss = critic(states, actions, events, reach_event_index = reach_index, horizon_cutoff = cutoff, already_reached = already_reached)
         critic_loss.backward()
         nn.utils.clip_grad_norm_(critic.parameters(), 1.)
         critic_optim.step()
 
-        dist = actor.dist(states, events)
+        actor_mask = ~already_reached
+        actor_states, actor_events = states[actor_mask], events[actor_mask]
+
+        dist = actor.dist(actor_states, actor_events)
         actions_new = dist.rsample()
-        values = critic(states, actions_new, events, return_values = True)
+        values = critic(actor_states, actions_new, actor_events, return_values = True)
         entropy = dist.entropy().sum(dim = -1)
 
         alpha = log_alpha.exp()
@@ -255,7 +290,8 @@ def main(
     # evaluation - fixed seeds so checkpoints are compared on identical episodes
 
     def eval_policy(state, goal):
-        return (actor.dist(state, goal).mean * 2.).clamp(-2., 2.)
+        mean = actor.dist(state, goal).mean
+        return (rearrange(mean, '... -> ... 1') * 2.).clamp(-2., 2.)
 
     def evaluate():
         stats = evaluate_actor(

@@ -5,7 +5,14 @@ import torch
 from torch.nn import Module, Linear
 
 from x_mlps_pytorch import MLP
-from survival_rl import HazardCritic, HazardCriticCompetitive, compute_first_dwell_time
+from survival_rl import (
+    HazardCritic,
+    HazardCriticCompetitive,
+    compute_first_dwell_time,
+    temporal_distance_loss,
+    separation_loss,
+    euclidean_reached
+)
 
 # mock actors
 
@@ -313,3 +320,141 @@ def test_compute_first_dwell_time():
     assert reach[0].tolist() == [-1, -1, -1, -1]
     assert reach[1].tolist() == [-1, -1, -1, -1]
     assert cutoff.tolist() == [[3, 2, 1, 0], [5, 4, 3, 2]]
+
+def test_temporal_distance_loss():
+    distance = torch.tensor([0.5, 3.0, 1.0])
+    reach = torch.tensor([1, 2, 0])
+    cutoff = torch.tensor([10, 10, 10])
+
+    # reach indexes next states: reach 0 is tau = 1
+
+    loss = temporal_distance_loss(distance, reach, cutoff, kappa = 0.1)
+    expected = (0.045 + 2.2 + 0.405) / 3
+
+    assert torch.allclose(loss, torch.tensor(expected), atol = 1e-6)
+
+def test_separation_loss():
+    phi = torch.zeros(3, 2)
+    psi = torch.tensor([[1., 0.]]).repeat(3, 1)
+    goal = torch.tensor([[0.], [1.], [3.]])
+
+    # two censored examples and six mismatched pairs, all at distance 1
+
+    reach = torch.tensor([2, -1, 5])
+    cutoff = torch.full((3,), 5)
+
+    loss = separation_loss(phi, psi, goal, reach, cutoff, kappa = 1., horizon = 5)
+    expected = (8 * 4.) / 8
+
+    assert torch.allclose(loss, torch.tensor(expected), atol = 1e-6)
+
+@param('critic_klass', (HazardCritic, HazardCriticCompetitive))
+def test_temporal_geometry_critic(critic_klass):
+    torch.manual_seed(0)
+
+    critic = critic_klass(
+        dim = 16,
+        depth = 2,
+        dim_state = 4,
+        num_actions = 7,
+        pred_time_bins = 16,
+        time_loss_weight = 1.,
+        separation_loss_weight = 1.
+    )
+
+    assert critic.temporal_geometry
+    assert critic.has_time_loss and critic.has_separation_loss
+
+    state = torch.randn(8, 4)
+    action = torch.randn(8, 7)
+    goal = torch.randn(8, 4)
+
+    reach = torch.tensor([1, 2, 3, -1, 0, 16, 4, 5])
+    cutoff = torch.full((8,), 16)
+
+    losses = critic(state, action, goal, reach_event_index = reach, horizon_cutoff = cutoff, return_losses = True)
+
+    assert losses.total.shape == ()
+    assert losses.hazard.shape == losses.time.shape == losses.separation.shape == ()
+    assert torch.isfinite(losses.total)
+
+    losses.total.backward()
+    assert all(p.grad is not None for p in critic.temporal.parameters())
+
+@param('critic_klass', (HazardCritic, HazardCriticCompetitive))
+def test_temporal_geometry_toggles(critic_klass):
+    critic = critic_klass(
+        dim = 16,
+        depth = 2,
+        dim_state = 4,
+        num_actions = 7,
+        pred_time_bins = 4,
+        time_loss_weight = 1.,
+        separation_loss_weight = 0.
+    )
+
+    assert critic.has_time_loss
+    assert not critic.has_separation_loss
+
+    critic = critic_klass(dim = 16, depth = 2, dim_state = 4, num_actions = 7, pred_time_bins = 4)
+
+    assert not critic.temporal_geometry
+    assert not critic.has_time_loss and not critic.has_separation_loss
+
+def test_logit0_value():
+    torch.manual_seed(0)
+
+    critic = HazardCritic(
+        dim = 16,
+        depth = 2,
+        dim_state = 4,
+        num_actions = 7,
+        pred_time_bins = 16,
+        temporal_geometry = True,
+        predict_already_reached = True
+    )
+
+    state = torch.randn(4, 4)
+    action = torch.randn(4, 7)
+    goal = torch.randn(4, 4)
+
+    # value is conditional on not already reached
+
+    value = critic(state, action, goal, return_values = True)
+    assert value.abs().min() > 0.
+
+    # hard onset: already reached means exactly zero
+
+    value = critic(state, action, goal, return_values = True, already_reached = torch.ones(4, dtype = torch.bool))
+    assert value.abs().max() < 1e-6
+
+@param('critic_klass', (HazardCritic, HazardCriticCompetitive))
+def test_already_reached_fn(critic_klass):
+    critic = critic_klass(
+        dim = 16,
+        depth = 2,
+        dim_state = 2,
+        num_actions = 1,
+        pred_time_bins = 4,
+        temporal_geometry = True,
+        time_loss_weight = 1.,
+        separation_loss_weight = 1.,
+        already_reached_fn = lambda state, goal: (state - goal).norm(dim = -1) <= 0.1
+    )
+
+    state = torch.tensor([[0., 0.], [5., 5.]])
+    goal = torch.tensor([[0., 0.], [0., 0.]])
+    action = torch.zeros(2, 1)
+
+    assert critic.goal_reached(state, goal).tolist() == [True, False]
+
+    # the already-reached row contributes exactly zero value
+
+    values = critic(state, action, goal, return_values = True)
+    assert values[0].item() == 0.
+    assert values[1].item() < 0.
+
+    # the helper exposed for custom predicates
+
+    reached = euclidean_reached(0.1, dim = 2)(state, goal)
+    assert reached.tolist() == [True, False]

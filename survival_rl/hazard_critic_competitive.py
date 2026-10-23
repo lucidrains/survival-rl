@@ -13,7 +13,15 @@ from x_mlps_pytorch import (
     AttnResidualNormedMLP
 )
 
-from survival_rl.survival_rl import CriticOutput, shift_event_probs
+from survival_rl.survival_rl import (
+    CriticOutput,
+    CriticLosses,
+    shift_event_probs,
+    masked_mean,
+    TemporalGeometry,
+    temporal_distance_loss,
+    separation_loss
+)
 
 # helpers
 
@@ -41,11 +49,28 @@ class HazardCriticCompetitive(Module):
         event_encoder = None,
         actor_event_kwarg = 'event',
         attn_residual = True,
-        discount_factor = 0.99
+        discount_factor = 0.99,
+        temporal_geometry = False,
+        time_loss_weight = 0.,
+        separation_loss_weight = 0.,
+        separation_goal_eps = 0.,
+        separation_goal_dim = None,
+        already_reached_fn = None
     ):
         super().__init__()
 
         self.actor_event_kwarg = actor_event_kwarg
+        self.already_reached_fn = already_reached_fn
+
+        temporal_geometry = temporal_geometry or time_loss_weight > 0. or separation_loss_weight > 0.
+
+        self.temporal_geometry = temporal_geometry
+        self.has_time_loss = time_loss_weight > 0.
+        self.has_separation_loss = separation_loss_weight > 0.
+        self.time_loss_weight = time_loss_weight
+        self.separation_loss_weight = separation_loss_weight
+        self.separation_goal_eps = separation_goal_eps
+        self.separation_goal_dim = separation_goal_dim
 
         mlp_klass = AttnResidualNormedMLP if attn_residual else ResidualNormedMLP
 
@@ -58,30 +83,39 @@ class HazardCriticCompetitive(Module):
 
         if exists(event_encoder):
             encode_event = True
-        elif encode_event:
+        elif encode_event or temporal_geometry:
             event_encoder = MLP(dim_event, dim, dim, activation = SiLU())
 
-        mlp_kwargs = dict(
-            dim_in = dim_state + dim_action,
-            dim = dim,
-            depth = depth,
-            film = True,
-            cond_dim = default(dim_event_encoded, dim if encode_event else dim_event),
-            cond_encoder = event_encoder
-        )
+        if temporal_geometry:
+            self.temporal = TemporalGeometry(
+                dim = dim,
+                dim_state = dim_state,
+                dim_action = dim_action,
+                dim_event = dim_event,
+                pred_time_bins = pred_time_bins + 1,
+                depth = depth,
+                goal_encoder = event_encoder
+            )
+        else:
+            mlp_kwargs = dict(
+                dim_in = dim_state + dim_action,
+                dim = dim,
+                depth = depth,
+                film = True,
+                cond_dim = default(dim_event_encoded, dim if encode_event else dim_event),
+                cond_encoder = event_encoder
+            )
 
-        if not attn_residual:
-            mlp_kwargs['residual_every'] = next(e for e in (4, 3, 2, 1) if depth % e == 0)
+            if not attn_residual:
+                mlp_kwargs['residual_every'] = next(e for e in (4, 3, 2, 1) if depth % e == 0)
 
-        self.mlp = mlp_klass(**mlp_kwargs)
+            self.mlp = mlp_klass(**mlp_kwargs)
+
+            self.pred_time_bins = Linear(dim, pred_time_bins + 1)
 
         self.num_time_bins = pred_time_bins
 
-        # one extra bucket holds the right censored / beyond horizon mass, and participates in every tail
-
-        self.pred_time_bins = Linear(dim, pred_time_bins + 1)
-
-        # calculate log discount factors upfront
+        self.kappa = -log(discount_factor)
 
         self.register_buffer('log_discounts', torch.arange(pred_time_bins) * log(discount_factor))
 
@@ -99,6 +133,9 @@ class HazardCriticCompetitive(Module):
 
         return -values if negate else values
 
+    def goal_reached(self, state, event):
+        return self.already_reached_fn(state, event) if exists(self.already_reached_fn) else None
+
     def forward(
         self,
         state,
@@ -106,11 +143,13 @@ class HazardCriticCompetitive(Module):
         event,
         reach_event_index = None, # -1 or >= horizon_cutoff treated as right-censored
         horizon_cutoff = None,
+        already_reached = None,
         return_values = False,
         bootstrap_state = None,   # state at t + steps, for censored transitions
         bootstrap_action = None,  # action taken at t + steps
         bootstrap_steps = None,   # certified failed dwell windows, 0 falls back to the censor tail
-        bootstrap_critic = None   # target critic for the shifted event pmf, defaults to self
+        bootstrap_critic = None,  # target critic for the shifted event pmf, defaults to self
+        return_losses = False
     ):
         horizon_cutoff = default(horizon_cutoff, self.num_time_bins)
         batch, device = state.shape[0], state.device
@@ -119,9 +158,13 @@ class HazardCriticCompetitive(Module):
 
         encoded_action = self.action_encoder(actions)
 
-        embed = self.mlp((state, encoded_action), cond = event)
+        phi = psi = distance = None
 
-        time_bin_logits = self.pred_time_bins(embed)
+        if self.temporal_geometry:
+            time_bin_logits, phi, psi, distance, _ = self.temporal(state, encoded_action, event)
+        else:
+            embed = self.mlp((state, encoded_action), cond = event)
+            time_bin_logits = self.pred_time_bins(embed)
 
         # competing bins - softmax makes the bins compete for a single unit of mass
 
@@ -132,10 +175,14 @@ class HazardCriticCompetitive(Module):
         log_tail = log_probs.flip(dims = (-1,)).logcumsumexp(dim = -1).flip(dims = (-1,))
         log_survival = log_tail[..., 1:]
 
+        if not exists(already_reached):
+            already_reached = self.goal_reached(state, event)
+
         # returning values, as discounted sum of survival probabilities
 
         if return_values:
-            return -(log_survival + self.log_discounts).exp().sum(dim = -1)
+            value = -(log_survival + self.log_discounts).exp().sum(dim = -1)
+            return torch.where(already_reached, 0., value) if exists(already_reached) else value
 
         # if no reach event index given, return the raw logits alongside the log survival function
 
@@ -156,6 +203,12 @@ class HazardCriticCompetitive(Module):
 
         reached_event = (reach_event_index >= 0) & (reach_event_index < horizon_cutoff)
 
+        if not exists(already_reached):
+            already_reached = self.goal_reached(state, event)
+
+        if not exists(already_reached):
+            already_reached = torch.zeros_like(reach_event_index, dtype = torch.bool)
+
         # optional bellman bootstrap on censored transitions
 
         if exists(bootstrap_steps):
@@ -169,4 +222,22 @@ class HazardCriticCompetitive(Module):
             boot_loss = -(target_event_probs * log_probs).sum(dim = -1)
             censored_loss = torch.where(bootstrap_steps > 0, boot_loss, censored_loss)
 
-        return torch.where(reached_event, hit_loss, censored_loss).mean()
+        hazard_loss = torch.where(reached_event, hit_loss, censored_loss)
+        hazard_loss = masked_mean(hazard_loss, ~already_reached)
+
+        loss_time = temporal_distance_loss(
+            distance, reach_event_index, horizon_cutoff, self.kappa, already_reached = already_reached
+        ) if self.has_time_loss else hazard_loss.new_zeros(())
+
+        loss_separation = separation_loss(
+            phi, psi, event, reach_event_index, horizon_cutoff,
+            self.kappa, self.num_time_bins, self.separation_goal_eps, self.separation_goal_dim,
+            already_reached = already_reached
+        ) if self.has_separation_loss else hazard_loss.new_zeros(())
+
+        total_loss = hazard_loss + self.time_loss_weight * loss_time + self.separation_loss_weight * loss_separation
+
+        if return_losses:
+            return CriticLosses(total_loss, hazard_loss, loss_time, loss_separation)
+
+        return total_loss
