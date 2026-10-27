@@ -32,7 +32,7 @@ from einops import repeat
 
 from env_ssl_wrapper import evaluate_actor
 from memmap_replay_buffer import ReplayBuffer
-from survival_rl import HazardCritic, compute_first_dwell_time
+from survival_rl import DwellCurriculum, HazardCritic, compute_first_dwell_time
 from torch_einops_utils import lens_to_mask
 from x_mlps_pytorch import MLP
 
@@ -47,6 +47,9 @@ def schedule_value(schedule, step):
             return value
     return schedule[-1][1]
 
+def print_stats(iteration, *fields):
+    print(' | '.join((f'iteration {iteration:4d}', *fields)), flush = True)
+
 # the goal is the balanced pole at the center of the track, with states scaled
 # so the eps-ball around the goal is the region the pole must dwell in
 
@@ -54,7 +57,6 @@ GOAL = torch.tensor([0., 0., 0., 0.])
 GOAL_DIM = GOAL.shape[-1]
 STATE_SCALE = torch.tensor([2.4, 3.0, 0.21, 3.0])
 
-DWELL_SCHEDULE = ((40, 1), (90, 2), (200, 4), (350, 8), (500, 12))
 EPSILON_SCHEDULE = ((150, 0.25), (500, 0.05))
 ENTROPY_SCHEDULE = ((250, 0.4), (500, 0.1))
 
@@ -114,7 +116,7 @@ def main(
     seed = 0,
     num_envs = 16,
     horizon = 500,
-    iterations = 500,
+    iterations = 400,
     eval_every = 10,
     num_eval_episodes = 10,
     warmup = 3,
@@ -124,6 +126,11 @@ def main(
     gumbel_hard = False,
     eps = 0.25,
     gamma = 0.99,
+    dwell_curriculum = True,
+    dwell_std_fraction = 0.5,
+    dwell_ema_beta = 0.99,
+    dwell_scale = 12.,
+    dwell_null_prob = 0.,
     batch_episodes = 8,
     grad_steps = 8,
     lr_actor = 3e-4,
@@ -141,6 +148,16 @@ def main(
     device = torch.device(device or ('mps' if torch.backends.mps.is_available() else 'cpu'))
     state_scale = STATE_SCALE.to(device)
     base_goal = GOAL.to(device)
+
+    curriculum = DwellCurriculum(
+        scale = dwell_scale,
+        beta = dwell_ema_beta,
+        std_fraction = dwell_std_fraction,
+        null_prob = dwell_null_prob,
+        device = device
+    )
+
+    event_dim = GOAL_DIM + curriculum.dwell_feature_dim
 
     # env
 
@@ -173,7 +190,7 @@ def main(
         dim_state = 4,
         num_actions = 2,
         pred_time_bins = horizon,
-        dim_event = GOAL_DIM + 1,
+        dim_event = event_dim,
         discount_factor = gamma
     ).to(device)
 
@@ -196,12 +213,15 @@ def main(
         is_base = np.random.rand(num_envs) < collect_base_prob
         goals = torch.tensor(np.where(is_base[:, None], 0., random_goals), dtype = torch.float32, device = device)
 
-        trajectories = [dict(obs = [], action = [], returns = 0.) for _ in range(num_envs)]
+        trajectories = [dict(obs = [], action = [], returns = 0., inside = 0, runs = 0, was_inside = False) for _ in range(num_envs)]
         active = list(range(num_envs))
 
         while active:
             idx = torch.tensor(active, device = device)
             states = torch.as_tensor(np.stack([obs[i] for i in active]), dtype = torch.float32, device = device)
+
+            in_goal = ((states / state_scale) - base_goal).norm(dim = -1) <= eps
+            in_goal_list = in_goal.tolist()
 
             with torch.no_grad():
                 if warmup:
@@ -227,6 +247,14 @@ def main(
 
             for j, i in enumerate(list(active)):
                 trajectory = trajectories[i]
+                is_inside = in_goal_list[j]
+
+                if is_inside:
+                    trajectory['inside'] += 1
+                    trajectory['runs'] += not trajectory['was_inside']
+
+                trajectory['was_inside'] = is_inside
+
                 trajectory['obs'].append(np.asarray(obs[i], dtype = np.float32))
                 trajectory['action'].append(action_repr_np[j])
 
@@ -243,7 +271,11 @@ def main(
 
                     active.remove(i)
 
+        dwells = np.array([t['inside'] / max(t['runs'], 1) for t in trajectories], dtype = np.float32)
+
         stats['collect_return'] = float(np.mean([t['returns'] for t in trajectories]))
+        stats['dwells'] = dwells
+        stats['achieved'] = float(dwells.mean())
 
     # survival relabeling - each transition is assigned a goal, and the event is the first dwell at that goal
 
@@ -272,8 +304,7 @@ def main(
 
         reach_index, cutoff = compute_first_dwell_time(goal, next_states = states, eps = eps, dwell_steps = dwell, lens = lens)
 
-        dwell_feature = torch.full((batch, timesteps, 1), dwell / DWELL_SCHEDULE[-1][1], device = device)
-        event = torch.cat((goal, dwell_feature), dim = -1)
+        event = curriculum.featurize(goal, dwell)
 
         valid = lens_to_mask(lens, timesteps)
 
@@ -325,17 +356,18 @@ def main(
 
         return eval_stats.mean
 
-    print(f'action repr: {action_repr} | device {device}', flush = True)
+    print(f'action repr: {action_repr} | dwell curriculum: {dwell_curriculum} | device {device}', flush = True)
     print(f'initial eval {evaluate():.1f}', flush = True)
 
     best_score = -float('inf')
 
     for iteration in range(1, iterations + 1):
-        dwell = schedule_value(DWELL_SCHEDULE, iteration)
         epsilon = schedule_value(EPSILON_SCHEDULE, iteration)
         target_entropy = schedule_value(ENTROPY_SCHEDULE, iteration)
 
         collect(epsilon, warmup = iteration <= warmup)
+
+        dwell = curriculum.update(stats['dwells']) if dwell_curriculum else 1
 
         loader = buffer.dataloader(batch_size = batch_episodes, to_named_tuple = ('obs', 'action', '_lens'), shuffle = True)
         losses = [update(batch.obs, batch.action, batch.lens, dwell, target_entropy) for _, batch in zip(range(grad_steps), loader)]
@@ -349,7 +381,15 @@ def main(
             best_score = score
             torch.save(dict(actor = actor.state_dict(), critic = critic.state_dict(), log_alpha = log_alpha, action_repr = action_repr, iteration = iteration), checkpoint_file)
 
-        print(f'iteration {iteration:4d} | dwell {dwell:2d} | train return {stats["collect_return"]:5.1f} | critic loss {np.mean([l[0] for l in losses]):.4f} | value {np.mean([l[1] for l in losses]):.2f} | eval return {score:5.1f}', flush = True)
+        print_stats(
+            iteration,
+            f'dwell {dwell:2d}',
+            f'[achieved {stats["achieved"]:5.1f} | mean {curriculum.mean:5.1f} | std {curriculum.std:4.1f}]',
+            f'train return {stats["collect_return"]:5.1f}',
+            f'critic loss {np.mean([l[0] for l in losses]):.4f}',
+            f'value {np.mean([l[1] for l in losses]):.2f}',
+            f'eval return {score:5.1f}'
+        )
 
         if score >= target_return:
             break

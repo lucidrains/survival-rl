@@ -32,6 +32,7 @@ from lunar_utils import BoundsWrapper
 from mean_conc_beta import Beta
 from memmap_replay_buffer import ReplayBuffer
 from survival_rl import (
+    DwellCurriculum,
     HazardCriticCompetitive,
     ExtractionSpec,
     PolicyExtractor,
@@ -54,6 +55,9 @@ def schedule_value(schedule, step):
         if step <= until:
             return value
     return schedule[-1][1]
+
+def print_stats(iteration, *fields):
+    print(' | '.join((f'iteration {iteration:4d}', *fields)), flush = True)
 
 # state pool for visited states
 
@@ -121,13 +125,16 @@ def main(
     warmup = 3,
     target_return = 20., landed_score_threshold = 50.,
     trajectory_dwell = 1, k_max = 16,
+    dwell_curriculum = True,
+    dwell_std_fraction = 0.5,
+    dwell_ema_beta = 0.99,
+    dwell_null_prob = 0.,
     eps = 0.35, gamma = 0.99,
     lr_actor = 3e-4, lr_critic = 1e-3,
     p_base = 0.40, p_trajectory = 0.40, p_random = 0.10, collect_base_prob = 0.8,
     mode = 'goal',                # goal | crash | both
     crash_weight = 1.0, crash_lr_scale = 0.1, smoothness_weight = 0.0,
     num_eval_episodes = 10,
-    dwell_schedule = ((60, 1), (150, 2), (350, 3), (700, 4), (1100, 6), (1600, 8), (2300, 10), (3500, 12)),
     epsilon_schedule = ((100, 0.25), (400, 0.1), (1500, 0.05), (3500, 0.02)),
     entropy_schedule = ((300, -1.0), (800, -1.5), (2000, -2.0), (3500, -2.5)),
     video_dir = 'videos',
@@ -148,6 +155,16 @@ def main(
     chunk_horizon = horizon // chunk_len
     gamma_chunk = gamma ** chunk_len
 
+    curriculum = DwellCurriculum(
+        scale = k_max,
+        beta = dwell_ema_beta,
+        std_fraction = dwell_std_fraction,
+        null_prob = dwell_null_prob,
+        device = device
+    )
+
+    event_dim = dim_goal + curriculum.dwell_feature_dim
+
     actor = Actor(dim_state, dim_goal, dim_action, dim_hidden, chunk_len, init_conc).to(device)
 
     critic = HazardCriticCompetitive(
@@ -156,7 +173,7 @@ def main(
         dim_state = dim_state,
         num_actions = dim_action * chunk_len,
         pred_time_bins = chunk_horizon,
-        dim_event = dim_goal + 1,
+        dim_event = event_dim,
         discount_factor = gamma_chunk,
         actor_event_kwarg = 'goal'
     ).to(device) if use_goal else None
@@ -254,7 +271,7 @@ def main(
         obs = [env.reset()[0] for env in envs]
         state_pool.add(np.stack(obs))
 
-        trajs = [dict(obs = [], action = [], next_obs = [], score = 0., run = 0, dwell = 0) for _ in range(num_envs)]
+        trajs = [dict(obs = [], action = [], next_obs = [], score = 0., inside = 0, runs = 0, was_inside = False) for _ in range(num_envs)]
         active = list(range(num_envs))
         lengths, scores, landed = [], [], 0
 
@@ -281,8 +298,13 @@ def main(
 
             for j, i in enumerate(list(active)):
                 t, act = trajs[i], actions_np[j]
-                t['run'] = t['run'] + 1 if in_goal_list[j] else 0
-                t['dwell'] = max(t['dwell'], t['run'])
+                is_inside = in_goal_list[j]
+
+                if is_inside:
+                    t['inside'] += 1
+                    t['runs'] += not t['was_inside']
+
+                t['was_inside'] = is_inside
 
                 next_o, reward, terminated, truncated, info = envs[i].step(act[None])
                 chunk_rewards = np.asarray(info.get('chunk_rewards', [reward]))
@@ -312,7 +334,10 @@ def main(
         stats['collect_return'] = float(np.mean(scores))
         stats['collect_len'] = float(np.mean(lengths))
         stats['landed'] = landed
-        stats['achieved'] = float(np.mean([t['dwell'] for t in trajs]))
+        dwells = np.array([t['inside'] / max(t['runs'], 1) for t in trajs], dtype = np.float32)
+
+        stats['dwells'] = dwells
+        stats['achieved'] = float(dwells.mean())
 
     # relabel
 
@@ -356,8 +381,13 @@ def main(
         stats['event_rate'] = (reached & valid).float().sum().item() / valid.sum().clamp(min = 1).item()
         stats['hit_time'] = reach_index[reached & valid].float().mean().item() if (reached & valid).any() else -1.
 
-        dwell_feature = torch.where(is_base_mask, dwell / k_max, trajectory_dwell / k_max)
-        event = torch.cat((goal, dwell_feature), dim = -1)
+        dwell_feature = torch.where(
+            is_base_mask,
+            torch.full_like(goal[..., :1], float(dwell)),
+            torch.full_like(goal[..., :1], float(trajectory_dwell))
+        )
+
+        event = curriculum.featurize(goal, dwell_feature)
 
         # crash critic labels - time to the adverse terminal, censored otherwise
 
@@ -469,11 +499,12 @@ def main(
     print(f'mode {mode} | initial eval | return {eval_return:.1f} | length {eval_length:.0f}', flush = True)
 
     for iteration in range(start_iteration, iterations + 1):
-        dwell = schedule_value(dwell_schedule, iteration)
         epsilon = schedule_value(epsilon_schedule, iteration)
         target_entropy = schedule_value(entropy_schedule, iteration) * chunk_len
 
         collect(epsilon, warmup = iteration <= warmup)
+
+        dwell = curriculum.update(stats['dwells']) if dwell_curriculum else 1
 
         loader = buffer.dataloader(batch_size = batch_episodes, to_named_tuple = ('obs', 'action', 'next_obs', 'crashed', '_lens'), shuffle = True)
         losses = [update(batch.obs, batch.action, batch.next_obs, batch.crashed, batch.lens, dwell, target_entropy) for _, batch in zip(range(grad_steps), loader)]
@@ -490,14 +521,20 @@ def main(
             crash_actor = np.mean([loss[2].get('crash', 0.) for loss in losses])
             smooth_actor = np.mean([loss[2].get('smooth', 0.) for loss in losses])
 
-            print(
-                f'iteration {iteration:4d} | mode {mode:5s} | dwell {dwell:2d} | achieved {stats["achieved"]:.1f} | '
-                f'critic {critic_loss:.4f} | crash {crash_loss:.4f} | goal actor {goal_actor:7.2f} | crash actor {crash_actor:7.2f} | '
-                f'smooth {smooth_actor:.4f} | jerk {stats["mean_jerk"]:.4f} | '
-                f'alpha {stats["alpha"]:.3f} | ent {stats["entropy"]:.2f} | coll ret {stats["collect_return"]:.1f} | '
-                f'len {stats["collect_len"]:.0f} | landed {stats["landed"]:2d} | ev {stats["event_rate"]:.3f} | '
-                f'hit {stats["hit_time"]:.1f} | eval return {eval_return:.1f} | eval len {eval_length:.0f}',
-                flush = True
+            print_stats(
+                iteration,
+                f'mode {mode}',
+                f'dwell {dwell:2d}',
+                f'[achieved {stats["achieved"]:.1f} | mean {curriculum.mean:.1f} | std {curriculum.std:.1f}]',
+                f'[critic {critic_loss:.4f} | crash {crash_loss:.4f}]',
+                f'[goal actor {goal_actor:7.2f} | crash actor {crash_actor:7.2f} | smooth {smooth_actor:.4f}]',
+                f'jerk {stats["mean_jerk"]:.4f}',
+                f'[alpha {stats["alpha"]:.3f} | ent {stats["entropy"]:.2f}]',
+                f'coll ret {stats["collect_return"]:.1f}',
+                f'len {stats["collect_len"]:.0f}',
+                f'landed {stats["landed"]:2d}',
+                f'[ev {stats["event_rate"]:.3f} | hit {stats["hit_time"]:.1f}]',
+                f'[eval return {eval_return:.1f} | eval len {eval_length:.0f}]'
             )
 
             if score > best_score:

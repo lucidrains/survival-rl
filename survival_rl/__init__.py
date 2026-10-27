@@ -17,6 +17,10 @@ from survival_rl.hazard_critic_competitive import (
     HazardCriticCompetitive
 )
 
+from survival_rl.dwell import (
+    DwellCurriculum
+)
+
 from survival_rl.extraction import (
     PolicyExtractor,
     ExtractionSpec,
