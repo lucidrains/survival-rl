@@ -140,6 +140,15 @@ target = curriculum.above_mean(0.5)
 
 Set `dwell_feature_dim = 0` to disable dwell features. Null dwells are zero features, so the critic can also produce an average event prediction.
 
+## MicroDuck demo
+
+Train a command-conditioned MicroDuck gait and waypoint navigator, then launch the interactive MuJoCo WASM frontend pointing at your checkpoint (click the floor or minimap to set waypoints)
+
+```bash
+$ uv run train_microduck_umaze.py
+$ uv run microduck_demo/serve.py videos/microduck_umaze_e2e/microduck_umaze_e2e.pt
+```
+
 ## Citations
 
 ```bibtex

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MicroDuck · Survival-RL Interactive Waypoint Control</title>
+<meta name="description" content="Interactive MuJoCo WASM + Three.js control frontend for the trained Survival-RL MicroDuck policy with live waypoint setting.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='%2311917e'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23ff671f'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="css/app.css">
+<script type="importmap">{"imports": {"three": "./vendor/three/three.module.min.js"}}</script>
+<script type="module" src="js/main.js"></script>
+</head>
+<body>
+<main>
+  <header class="header">
+    <div>
+      <h1><span class="brand-dot" aria-hidden="true"></span>MicroDuck · Survival-RL</h1>
+      <p class="subtitle">Real-time bipedal MicroDuck policy running live in MuJoCo WASM — click the floor or minimap to place &amp; queue waypoints.</p>
+    </div>
+    <div class="badges" aria-label="Architecture summary">
+      <span class="badge" id="policy-badge" hidden></span>
+      <span class="badge">50 Hz SuperMimic Walker</span>
+      <span class="badge">2 Hz Survival-RL Waypoint Nav</span>
+      <span class="badge">MuJoCo 3.7 WASM</span>
+    </div>
+  </header>
+
+  <section class="sim" aria-label="MicroDuck interactive simulation">
+    <div class="sim-stage" id="duck-stage">
+      <div class="sim-status" id="duck-status">Initializing MicroDuck simulation…</div>
+    </div>
+    <aside class="sim-panel" id="duck-panel" aria-label="Simulation controls"></aside>
+  </section>
+
+  <footer class="footnote">
+    <span>Left-drag to orbit · Scroll to zoom · Right-drag to pan · Click floor or map to place waypoints (Shift+click to queue) · Edit walls live</span>
+    <span>14-DoF MicroDuck trained via <code>train_microduck_umaze.py</code></span>
+  </footer>
+</main>
+</body>
+</html>
