@@ -142,7 +142,13 @@ Set `dwell_feature_dim = 0` to disable dwell features. Null dwells are zero feat
 
 ## MicroDuck demo
 
-Train a command-conditioned MicroDuck gait and waypoint navigator, then launch the interactive MuJoCo WASM frontend pointing at your checkpoint (click the floor or minimap to set waypoints)
+Train a command-conditioned MicroDuck gait and waypoint navigator from scratch and load it directly into the interactive MuJoCo WASM frontend (click the floor or minimap to set waypoints)
+
+```bash
+$ uv run microduck_demo/serve.py --train
+```
+
+Or run training and serving separately (or omit arguments to use the bundled policy):
 
 ```bash
 $ uv run train_microduck_umaze.py

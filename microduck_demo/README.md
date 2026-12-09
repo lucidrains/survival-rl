@@ -4,19 +4,24 @@ Browser-side MuJoCo WASM + Three.js frontend for policies trained with [`train_m
 
 ### Usage
 
+Train both the 50 Hz SuperMimic gait and 2 Hz Survival-RL waypoint navigator from scratch and load them directly into the simulation:
+
 ```bash
-uv run microduck_demo/serve.py videos/microduck_umaze_e2e/microduck_umaze_e2e.pt
+uv run microduck_demo/serve.py --train
 ```
 
-Or point at a run directory, explicit walker, or omit arguments for the bundled policy:
+Or launch directly with pre-trained checkpoints, a run directory, or the bundled policy:
 
 ```bash
+uv run microduck_demo/serve.py videos/microduck_umaze_e2e/microduck_umaze_e2e.pt
 uv run microduck_demo/serve.py videos/microduck_umaze_e2e
 uv run microduck_demo/serve.py --policy path/to/nav.pt --walker path/to/walker.pt
 uv run microduck_demo/serve.py
 ```
 
-Flags: `--port 8000`, `--host 127.0.0.1`, `--no-browser`, `--save`.
+Server flags: `--port 8000`, `--host 127.0.0.1`, `--no-browser`, `--save`.
+
+Training flags (with `--train`): `--train-dir`, `--phase1-iters 240`, `--phase2-iters 100`, `--walker <ckpt>` (reuse Phase 1 walker), `--waypoints`, `--seed 0`, `--device`, `--no-video`.
 
 ### Controls
 

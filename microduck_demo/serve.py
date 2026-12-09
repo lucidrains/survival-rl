@@ -10,11 +10,16 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import gzip
 import http.server
 import json
+import os
+import shutil
 import socketserver
 import struct
+import subprocess
+import sys
 import webbrowser
 from pathlib import Path
 
@@ -25,6 +30,8 @@ import torch
 
 DEMO_DIR = Path(__file__).resolve().parent
 REPO_DIR = DEMO_DIR.parent
+TRAIN_SCRIPT = REPO_DIR / 'train_microduck_umaze.py'
+DEFAULT_TRAIN_DIR = REPO_DIR / 'videos/microduck_umaze_e2e'
 DEFAULT_BUNDLE = DEMO_DIR / 'assets/policies/microduck_policies.bin.gz'
 POLICY_ROUTE = '/assets/policies/microduck_policies.bin.gz'
 
@@ -202,6 +209,69 @@ def resolve_checkpoints(policy_arg: str | None, walker_arg: str | None) -> tuple
 
     return walker_path.resolve(), nav_path.resolve() if exists(nav_path) else None
 
+# training from scratch
+
+def train_from_scratch(
+    out_dir: Path,
+    *,
+    phase1_iters: int = 240,
+    phase2_iters: int = 100,
+    walker_ckpt: Path | None = None,
+    waypoints: str | None = None,
+    seed: int = 0,
+    device: str | None = None,
+    render_video: bool = True,
+) -> tuple[Path, Path]:
+    if not TRAIN_SCRIPT.exists():
+        raise FileNotFoundError(f'training script not found: {TRAIN_SCRIPT}')
+
+    out_dir = out_dir.expanduser().resolve()
+    out_dir.mkdir(parents = True, exist_ok = True)
+
+    train_args = [
+        f'--video_dir={out_dir}',
+        f'--phase1_iters={phase1_iters}',
+        f'--phase2_iters={phase2_iters}',
+        f'--seed={seed}',
+        f'--render_video={render_video}',
+    ]
+
+    if exists(walker_ckpt):
+        walker_ckpt = walker_ckpt.expanduser().resolve()
+        if not walker_ckpt.exists():
+            raise FileNotFoundError(f'walker checkpoint not found: {walker_ckpt}')
+        train_args.append(f'--phase1_ckpt={walker_ckpt}')
+
+    if exists(waypoints):
+        train_args.append(f'--waypoints={waypoints}')
+
+    if exists(device):
+        train_args.append(f'--device={device}')
+
+    uv = shutil.which('uv')
+    cmd = [uv, 'run', '--script', str(TRAIN_SCRIPT), *train_args] if exists(uv) else [sys.executable, str(TRAIN_SCRIPT), *train_args]
+    env = {k: v for k, v in os.environ.items() if k != 'VIRTUAL_ENV'} if exists(uv) else dict(os.environ)
+    env['PYTHONUNBUFFERED'] = '1'
+
+    mode = f'Phase 2 waypoint (reusing {walker_ckpt.name})' if exists(walker_ckpt) else 'Phase 1 gait + Phase 2 waypoint from scratch'
+    print(f'train  : {mode}', flush = True)
+    print(f'output : {out_dir}', flush = True)
+
+    try:
+        subprocess.run(cmd, check = True, env = env)
+    except KeyboardInterrupt:
+        print('\ntraining interrupted.', flush = True)
+        raise SystemExit(130)
+    except subprocess.CalledProcessError as err:
+        raise SystemExit(err.returncode)
+
+    trained_walker = default(walker_ckpt, out_dir / 'supermimic_cmd_walker.pt').resolve()
+    trained_nav = (out_dir / 'microduck_umaze_e2e.pt').resolve()
+    if not trained_walker.exists() or not trained_nav.exists():
+        raise FileNotFoundError(f'training completed without expected checkpoints in {out_dir}')
+
+    return trained_walker, trained_nav
+
 # http server
 
 def make_handler(policy_bytes: bytes | None):
@@ -240,20 +310,67 @@ def make_handler(policy_bytes: bytes | None):
 class ReusableTCPServer(socketserver.TCPServer):
     allow_reuse_address = True
 
+def bind_server(host: str, port: int, handler, *, fallback: bool = False) -> ReusableTCPServer:
+    try:
+        return ReusableTCPServer((host, port), handler)
+    except OSError as err:
+        if not fallback or err.errno != errno.EADDRINUSE:
+            raise
+    for candidate in range(port + 1, port + 21):
+        try:
+            srv = ReusableTCPServer((host, candidate), handler)
+            print(f'note   : port {port} in use; serving on port {candidate} instead', flush = True)
+            return srv
+        except OSError as err:
+            if err.errno != errno.EADDRINUSE:
+                raise
+    srv = ReusableTCPServer((host, 0), handler)
+    print(f'note   : port {port} in use; serving on port {srv.server_address[1]} instead', flush = True)
+    return srv
+
 # cli
 
 def main():
     ap = argparse.ArgumentParser(description = 'Interactive 3D MuJoCo WASM frontend for MicroDuck policies')
-    ap.add_argument('policy_pos', nargs = '?', default = None, help = 'Path to policy .pt or run directory')
+    ap.add_argument('policy_pos', nargs = '?', default = None, help = 'Path to policy .pt or run directory (or output dir with --train)')
     ap.add_argument('--policy', '--nav', dest = 'policy_opt', default = None, help = 'Path to policy .pt or run directory')
-    ap.add_argument('--walker', default = None, help = 'Explicit path to supermimic_cmd_walker.pt')
+    ap.add_argument('--walker', default = None, help = 'Explicit path to supermimic_cmd_walker.pt (reused for Phase 1 with --train)')
+    ap.add_argument('--train', action = 'store_true', help = 'Train MicroDuck gait + waypoint navigator from scratch before launching')
+    ap.add_argument('--train-dir', default = None, help = 'Output directory for --train checkpoints and videos (default: videos/microduck_umaze_e2e)')
+    ap.add_argument('--phase1-iters', type = int, default = 240, help = 'Phase 1 SuperMimic gait iterations (with --train)')
+    ap.add_argument('--phase2-iters', type = int, default = 100, help = 'Phase 2 Survival-RL waypoint iterations (with --train)')
+    ap.add_argument('--waypoints', default = None, help = 'Custom eval waypoints "x1,y1;x2,y2;..." (with --train)')
+    ap.add_argument('--seed', type = int, default = 0, help = 'Random seed (with --train)')
+    ap.add_argument('--device', default = None, help = 'Torch device for training: cuda, mps, or cpu (with --train)')
+    ap.add_argument('--no-video', action = 'store_true', help = 'Skip rendering offline training videos (with --train)')
     ap.add_argument('--save', action = 'store_true', help = 'Save packed policy bundle to assets/policies/')
     ap.add_argument('--host', default = '127.0.0.1')
     ap.add_argument('--port', type = int, default = 8000)
     ap.add_argument('--no-browser', action = 'store_true')
     args = ap.parse_args()
 
-    walker_ckpt, nav_ckpt = resolve_checkpoints(args.policy_opt or args.policy_pos, args.walker)
+    if args.train:
+        if exists(args.policy_opt):
+            ap.error('--train cannot be combined with --policy/--nav; use --train-dir to choose the output directory')
+        if exists(args.policy_pos) and exists(args.train_dir):
+            ap.error('pass either a positional output directory or --train-dir, not both')
+        if exists(args.policy_pos) and Path(args.policy_pos).suffix == '.pt':
+            ap.error('with --train, pass an output directory rather than a .pt checkpoint path')
+
+        out_dir = Path(args.train_dir or args.policy_pos) if exists(args.train_dir or args.policy_pos) else DEFAULT_TRAIN_DIR
+        walker_arg = Path(args.walker) if exists(args.walker) else None
+        walker_ckpt, nav_ckpt = train_from_scratch(
+            out_dir,
+            phase1_iters = args.phase1_iters,
+            phase2_iters = args.phase2_iters,
+            walker_ckpt = walker_arg,
+            waypoints = args.waypoints,
+            seed = args.seed,
+            device = args.device,
+            render_video = not args.no_video,
+        )
+    else:
+        walker_ckpt, nav_ckpt = resolve_checkpoints(args.policy_opt or args.policy_pos, args.walker)
     policy_bytes = None
 
     if exists(walker_ckpt):
@@ -274,8 +391,8 @@ def main():
     else:
         raise FileNotFoundError(f'no policy checkpoint given and {DEFAULT_BUNDLE} missing')
 
-    url = f'http://{args.host}:{args.port}/'
-    with ReusableTCPServer((args.host, args.port), make_handler(policy_bytes)) as httpd:
+    with bind_server(args.host, args.port, make_handler(policy_bytes), fallback = args.train) as httpd:
+        url = f'http://{args.host}:{httpd.server_address[1]}/'
         print(f'serving -> {url} (Ctrl+C to stop)', flush = True)
         if not args.no_browser:
             webbrowser.open(url)
