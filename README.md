@@ -160,6 +160,16 @@ $ uv run train_microduck_umaze.py
 $ uv run microduck_demo/serve.py videos/microduck_umaze_e2e/microduck_umaze_e2e.pt
 ```
 
+### Stereo vision apartment navigation
+
+Train a stereo `VisionSimba` policy on a procedurally cluttered 6-room apartment with dynamic rigid-body obstacles and fail-on-first-collision hazard avoidance:
+
+<a href="./assets/microduck_apartment.mp4"><img src="./assets/microduck_apartment.webp" width="500px"></img></a>
+
+```bash
+$ uv run train_microduck_apartment.py
+```
+
 ## Citations
 
 ```bibtex
