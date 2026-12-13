@@ -141,8 +141,26 @@ class HazardCriticCompetitive(Module):
 
         self.register_buffer('log_discounts', torch.arange(pred_time_bins) * log(discount_factor))
 
-    def extract_policy(self, actor, state, event = None, negate = False):
-        return extract_policy_from(self, actor, state, event, negate)
+    def extract_policy(
+        self,
+        actor,
+        state,
+        event = None,
+        negate = False,
+        actor_event_kwarg = None,
+        actor_signature_fn = None,
+        **kwargs
+    ):
+        return extract_policy_from(
+            self,
+            actor,
+            state,
+            event,
+            negate,
+            actor_event_kwarg = default(actor_event_kwarg, self.actor_event_kwarg),
+            actor_signature_fn = default(actor_signature_fn, self.actor_signature_fn),
+            **kwargs
+        )
 
     def goal_reached(self, state, event = None):
         return self.already_reached_fn(state, event) if self.condition_on_event and exists(self.already_reached_fn) else None

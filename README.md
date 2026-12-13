@@ -63,6 +63,11 @@ loss.backward()
 
 loss = -critic.extract_policy(actor, state, event, negate = True).mean()
 loss.backward()
+
+# or pass `num_candidates > 1` for candidate-based AWR with z-scored advantages (helpful around obstacles)
+
+loss = -critic.extract_policy(actor, state, event, num_candidates = 16).mean()
+loss.backward()
 ```
 
 The reach indices are computed from trajectory data with `compute_first_dwell_time`, which finds the first time each trajectory dwells within `eps` of its event.
@@ -175,5 +180,16 @@ $ uv run microduck_demo/serve.py videos/microduck_umaze_e2e/microduck_umaze_e2e.
     year    = {2026},
     note    = {19th European Workshop on Reinforcement Learning (EWRL), Oral},
     url     = {https://arxiv.org/abs/2605.31273}
+}
+```
+
+```bibtex
+@inproceedings{anonymous2027rdr,
+    title     = {Relative Deadline Regret for Goal-Conditioned Reinforcement Learning},
+    author    = {Anonymous},
+    booktitle = {Submitted to The Fifteenth International Conference on Learning Representations},
+    year      = {2027},
+    url       = {https://openreview.net/forum?id=w4UZCp5F3b},
+    note      = {under review}
 }
 ```

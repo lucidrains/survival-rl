@@ -6,10 +6,12 @@ from typing import Callable, NamedTuple, Sequence
 
 import torch
 from torch import Tensor, nn
+import torch.nn.functional as F
 from torch.optim import AdamW, Optimizer
 
-from einops import repeat
+from einops import einsum, rearrange, reduce, repeat
 
+from torch_einops_utils import safe_cat, z_score
 from torch_einops_utils.shape import size
 
 # helpers
@@ -20,13 +22,16 @@ def exists(v):
 def default(v, d):
     return v if exists(v) else d
 
+def cast_tuple(t):
+    return tuple(t) if isinstance(t, (list, tuple)) else (t,)
+
 # common names for the conditioning input - the first one present in the actor
 # signature wins, so state-only / event / goal / condition actors all work
 
 DEFAULT_EVENT_KWARGS = ('event', 'goal', 'condition', 'cond', 'context', 'target', 'task')
 
 def default_actor_signature(actor):
-    fn = getattr(actor, 'forward', actor)
+    fn = actor.forward if isinstance(actor, nn.Module) else actor
 
     try:
         return inspect.signature(fn)
@@ -87,8 +92,72 @@ def call_actor(
 
     return actor(state)
 
+# sample candidate actions around the actor output: current, local gaussian, and uniform
+
+def sample_action_candidates(
+    actions: Tensor,
+    num_candidates: int,
+    noise_std = 0.35,
+    uniform_frac = 0.25,
+    bounds: tuple[float, float] | None = (-1., 1.)
+) -> Tensor:
+    assert num_candidates >= 2
+    assert noise_std >= 0.
+    assert 0. <= uniform_frac <= 1.
+
+    actions = actions.detach()
+
+    if exists(bounds):
+        low, high = bounds
+        assert low < high
+        actions = actions.clamp(low, high)
+
+    num_samples = num_candidates - 1
+    num_uniform = round(num_samples * uniform_frac) if exists(bounds) else 0
+    num_noisy = num_samples - num_uniform
+
+    current = rearrange(actions, 'b ... -> b 1 ...')
+
+    noisy = None
+    if num_noisy > 0:
+        noisy = repeat(actions, 'b ... -> b k ...', k = num_noisy)
+        noisy = noisy + torch.randn_like(noisy) * noise_std
+
+        if exists(bounds):
+            noisy = noisy.clamp(low, high)
+
+    uniform = None
+    if num_uniform > 0:
+        batch, *dims = actions.shape
+        uniform = actions.new_empty(batch, num_uniform, *dims).uniform_(low, high)
+
+    return safe_cat((current, noisy, uniform), dim = 1)
+
+# evaluate one or more critics, taking the pessimistic min over an ensemble
+
+def score_critics(
+    critics,
+    state,
+    actions,
+    event = None,
+    negate = False
+):
+    values = [
+        critic(state, actions, event, return_values = True)
+        for critic in critics
+    ]
+
+    if negate:
+        values = [-value for value in values]
+
+    if len(values) == 1:
+        return values[0]
+
+    return torch.stack(values).min(dim = 0).values
+
 # one differentiable extraction objective
 # negate = False pulls toward the event, negate = True pushes it away
+# pass num_candidates > 1 for candidate-based AWR with z-scored advantages
 
 def extract_policy(
     critic,
@@ -97,21 +166,57 @@ def extract_policy(
     event = None,
     negate = False,
     actions = None,
+    actor_event_kwarg = DEFAULT_EVENT_KWARGS,
     actor_signature_fn = None,
-    actor_event = None
+    actor_event = None,
+    num_candidates = 0,
+    candidate_noise_std = 0.35,
+    candidate_uniform_frac = 0.25,
+    candidate_temp = 2.,
+    action_bounds = (-1., 1.)
 ):
+    critics = cast_tuple(critic)
+
     # critic event and actor event may differ - a goal-conditioned actor can be
     # scored by a state-only critic, or by a critic conditioned on another event
 
     if not exists(actions):
-        event_kwarg = getattr(critic, 'actor_event_kwarg', DEFAULT_EVENT_KWARGS)
-        actor_signature_fn = default(actor_signature_fn, getattr(critic, 'actor_signature_fn', None))
+        actions = call_actor(
+            actor,
+            state,
+            default(actor_event, event),
+            actor_event_kwarg,
+            actor_signature_fn
+        )
 
-        actions = call_actor(actor, state, default(actor_event, event), event_kwarg, actor_signature_fn)
+    if num_candidates <= 1:
+        return score_critics(critics, state, actions, event, negate = negate)
 
-    values = critic(state, actions, event, return_values = True)
+    assert candidate_temp > 0.
 
-    return -values if negate else values
+    # score candidate actions and regress toward their advantage-weighted mean
+
+    with torch.no_grad():
+        candidates = sample_action_candidates(
+            actions,
+            num_candidates,
+            noise_std = candidate_noise_std,
+            uniform_frac = candidate_uniform_frac,
+            bounds = action_bounds
+        )
+
+        flat_state = repeat(state, 'b ... -> (b k) ...', k = num_candidates)
+        flat_actions = rearrange(candidates, 'b k ... -> (b k) ...')
+        flat_event = repeat(event, 'b ... -> (b k) ...', k = num_candidates) if exists(event) else None
+
+        values = score_critics(critics, flat_state, flat_actions, flat_event, negate = negate)
+        values = rearrange(values, '(b k) -> b k', k = num_candidates)
+
+        weights = (candidate_temp * z_score(values, dim = -1)).softmax(dim = -1)
+        target_action = einsum(weights, candidates, 'b k, b k ... -> b ...')
+
+    mse = F.mse_loss(actions, target_action, reduction = 'none')
+    return -reduce(mse, 'b ... -> b', 'mean')
 
 # one entry in a collection of extraction targets
 # event conditions the critic, actor_event conditions the actor and defaults to the step event
@@ -128,6 +233,7 @@ class ExtractionSpec(NamedTuple):
     action_adapter: Callable | None = None
     loss_fn: Callable | None = None
     actor_event: Tensor | Callable | None = None
+    extract_kwargs: dict | None = None
 
 # manage a collection of critics and auxiliary losses on one actor forward
 
@@ -172,9 +278,7 @@ class PolicyExtractor:
 
     @staticmethod
     def critics_of(spec):
-        if not exists(spec.critic):
-            return ()
-        return tuple(spec.critic) if isinstance(spec.critic, (list, tuple)) else (spec.critic,)
+        return cast_tuple(spec.critic) if exists(spec.critic) else ()
 
     def spec_lr(self, spec):
         if exists(spec.lr):
@@ -208,14 +312,15 @@ class PolicyExtractor:
         losses = []
 
         if exists(spec.critic):
-            values = torch.stack([
-                extract_policy(critic, self.actor, states, event, spec.negate, actions = actions)
-                for critic in self.critics_of(spec)
-            ])
-
-            # pessimistic ensemble - lower value is worse, regardless of direction
-
-            value = values.min(dim = 0).values
+            value = extract_policy(
+                self.critics_of(spec),
+                self.actor,
+                states,
+                event,
+                spec.negate,
+                actions = actions,
+                **default(spec.extract_kwargs, {})
+            )
             losses.append(-(value * spec.weight).mean())
 
         if exists(spec.loss_fn):
