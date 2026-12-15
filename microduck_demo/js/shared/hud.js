@@ -8,7 +8,7 @@ const ICONS = {
   drive: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="6" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="2.5" y="12" width="6" height="6" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="9" y="12" width="6" height="6" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="15.5" y="12" width="6" height="6" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 7.6V4.8M10.8 6l1.2-1.2L13.2 6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
 
-// floating telemetry hud
+// Shared floating telemetry HUD (with live sparkline) & transient animated HintPill
 
 export class Hud {
   constructor(stage) {
@@ -49,7 +49,7 @@ export class Hud {
   drawSpark(hist) {
     const { x, W, H } = canvas2d(this.spark, 196, 44);
     x.clearRect(0, 0, W, H);
-    if (hist.length < 2) return;
+    if (!hist || hist.length < 2) return;
 
     const t0 = hist[0].t, t1 = Math.max(hist[hist.length - 1].t, t0 + 1);
     for (const [key, color, minTop] of [['a', SPACE, 0.2], ['b', TEAL, 0.16]]) {
@@ -67,8 +67,6 @@ export class Hud {
   }
 }
 
-// transient hint toast
-
 export class HintPill {
   constructor(stage, seconds = 8) {
     this.seconds = seconds;
@@ -79,9 +77,9 @@ export class HintPill {
     this.timer = 0;
   }
 
-  show(text, icon) {
+  show(text, icon = 'click') {
     this.text.textContent = text;
-    this.icon.innerHTML = ICONS[icon];
+    this.icon.innerHTML = ICONS[icon] || ICONS.click;
     this.el.classList.remove('gone');
     clearTimeout(this.timer);
     this.timer = setTimeout(() => this.done(), this.seconds * 1000);

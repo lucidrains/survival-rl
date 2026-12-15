@@ -526,3 +526,70 @@ def test_already_reached_fn(critic_klass):
 
     reached = euclidean_reached(0.1, dim = 2)(state, goal)
     assert reached.tolist() == [True, False]
+
+@param('critic_klass', (HazardCritic, HazardCriticCompetitive))
+def test_bootstrap_event(critic_klass):
+    torch.manual_seed(0)
+
+    critic = critic_klass(
+        dim = 16,
+        depth = 2,
+        dim_state = 4,
+        num_actions = 2,
+        dim_event = 3,
+        pred_time_bins = 8,
+    )
+    target = critic_klass(
+        dim = 16,
+        depth = 4,
+        dim_state = 4,
+        num_actions = 2,
+        dim_event = 3,
+        pred_time_bins = 8,
+    )
+    with torch.no_grad():
+        for name, p in target.named_parameters():
+            if 'film' in name:
+                p.normal_(0., 0.5)
+
+    state = torch.randn(4, 4)
+    action = torch.randn(4, 2)
+    event = torch.randn(4, 3)
+    boot_state = torch.randn(4, 4)
+    boot_action = torch.randn(4, 2)
+    boot_event = torch.randn(4, 3)
+    reach = torch.tensor([-1, 2, -1, -1])
+    boot_steps = torch.tensor([2, 0, 3, 1])
+
+    loss_default = critic(
+        state, action, event,
+        reach_event_index = reach,
+        bootstrap_state = boot_state,
+        bootstrap_action = boot_action,
+        bootstrap_steps = boot_steps,
+        bootstrap_critic = target,
+    )
+    loss_same = critic(
+        state, action, event,
+        reach_event_index = reach,
+        bootstrap_state = boot_state,
+        bootstrap_action = boot_action,
+        bootstrap_steps = boot_steps,
+        bootstrap_critic = target,
+        bootstrap_event = event,
+    )
+    loss_rel = critic(
+        state, action, event,
+        reach_event_index = reach,
+        bootstrap_state = boot_state,
+        bootstrap_action = boot_action,
+        bootstrap_steps = boot_steps,
+        bootstrap_critic = target,
+        bootstrap_event = boot_event,
+    )
+
+    assert torch.allclose(loss_default, loss_same, atol = 1e-6)
+    assert torch.isfinite(loss_rel)
+    assert not torch.allclose(loss_default, loss_rel)
+    loss_rel.backward()
+    assert any(p.grad is not None for p in critic.parameters())

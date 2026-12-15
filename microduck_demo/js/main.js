@@ -1,5 +1,5 @@
-import { fetchJSON, fetchBuffer } from './util.js';
-import { loadMuJoCo } from './sim/mujoco.js';
+import { fetchJSON, fetchBuffer } from './shared/util.js';
+import { loadMuJoCo } from './shared/mujoco.js';
 import { MicroDuckPolicies } from './sim/policy.js';
 import { MicroDuckView } from './scene.js';
 import { MicroDuckController } from './controller.js';

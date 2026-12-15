@@ -1,4 +1,4 @@
-import { canvas2d, isDark } from './util.js';
+import { canvas2d, isDark } from './shared/util.js';
 
 export class Minimap {
   constructor(canvas) {

@@ -1,4 +1,4 @@
-import { clip } from './util.js';
+import { clip } from './shared/util.js';
 
 const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 const keyOf = (r, c) => `${r},${c}`;

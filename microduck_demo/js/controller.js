@@ -1,5 +1,5 @@
-import { el, row, button, segmented, animate, clip, pointerVerb } from './util.js';
-import { Hud, HintPill } from './hud.js';
+import { el, row, button, segmented, animate, clip, pointerVerb, interpQpos } from './shared/util.js';
+import { Hud, HintPill } from './shared/hud.js';
 import { Minimap } from './minimap.js';
 import { MazeGrid, generateRandomMaze } from './maze.js';
 import { MicroDuckEnv } from './sim/microduck_env.js';
@@ -25,21 +25,6 @@ const OPEN_CLICKS = [
 
 const DRIVE_KEYS = new Set(['ArrowUp', 'KeyW', 'ArrowDown', 'KeyS', 'ArrowLeft', 'KeyA', 'ArrowRight', 'KeyD']);
 const MAX_WAYPOINTS = 48;
-
-// pose interpolation
-
-function interpQpos(prev, cur, u, out) {
-  for (let i = 0; i < 3; i++) out[i] = prev[i] + (cur[i] - prev[i]) * u;
-  const sgn = prev[3] * cur[3] + prev[4] * cur[4] + prev[5] * cur[5] + prev[6] * cur[6] < 0 ? -1 : 1;
-  const qw = prev[3] + (sgn * cur[3] - prev[3]) * u;
-  const qx = prev[4] + (sgn * cur[4] - prev[4]) * u;
-  const qy = prev[5] + (sgn * cur[5] - prev[5]) * u;
-  const qz = prev[6] + (sgn * cur[6] - prev[6]) * u;
-  const inv = 1 / (Math.hypot(qw, qx, qy, qz) || 1);
-  out[3] = qw * inv; out[4] = qx * inv; out[5] = qy * inv; out[6] = qz * inv;
-  for (let i = 7; i < cur.length; i++) out[i] = prev[i] + (cur[i] - prev[i]) * u;
-  return out;
-}
 
 // controller
 

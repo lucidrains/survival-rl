@@ -1,0 +1,129 @@
+/* Apartment-specific overrides layered on shared css/base.css (microduck_demo/css/app.css) */
+
+main { max-width: 1380px; padding: 12px 18px 16px; }
+
+.header { margin-bottom: 10px; }
+.sim-stage { min-height: 520px; }
+.sim-panel { padding: 12px 14px; gap: 9px; }
+.sim-controls { gap: 9px; }
+.wp-list { max-height: 148px; }
+
+.sim-stage .minimap {
+  width: 236px;
+  height: 172px;
+}
+
+.sim-stage .minimap.drop-mode {
+  border-color: #d65a31;
+  box-shadow: 0 0 0 2px rgba(214, 90, 49, 0.55), 0 2px 12px rgba(0, 0, 0, 0.22);
+}
+
+.stage-time.with-map { top: 192px; }
+
+/* live stereo VisionSimba eye preview */
+
+.stereo-pip {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  background: rgba(18, 24, 22, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 10px;
+  padding: 7px 8px 6px;
+  color: #e4eeea;
+  z-index: 3;
+  pointer-events: none;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
+}
+
+.stereo-pip-head {
+  font-size: 0.64rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #a9bdb6;
+  margin-bottom: 5px;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.stereo-pip-canvases { display: flex; gap: 6px; }
+
+.stereo-eye-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.stereo-eye-wrap span { font-size: 0.60rem; color: #93a8a0; }
+
+.stereo-eye-wrap canvas {
+  width: 68px;
+  height: 68px;
+  border-radius: 5px;
+  image-rendering: pixelated;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: #111;
+}
+
+/* apartment seed controls & primary accent button */
+
+.seed-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.seed-row input[type="number"] {
+  width: 82px;
+  padding: 5px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.seed-row button.primary,
+.sim-buttons button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.seed-row button.primary:hover,
+.sim-buttons button.primary:hover {
+  filter: brightness(1.06);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.wp-room {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--accent-ink);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+code {
+  font-family: var(--mono);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 0.76rem;
+}
+
+@media (max-width: 560px) {
+  .sim-stage .minimap { width: 156px; height: 114px; }
+  .stage-time.with-map { top: 134px; }
+  .stereo-pip { display: none; }
+}

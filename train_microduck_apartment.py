@@ -14,10 +14,15 @@
 End-to-end MicroDuck stereo-vision navigation in a 6-room L-shaped furnished apartment
 with dynamic floor clutter (real MuJoCo rigid-body contacts, fail-on-first-collision):
   Phase 1 (supermimic): 50 Hz 14-DoF bipedal walker conditioned on cmd = (vx, w).
-  Phase 2 (survival_rl + VisionSimba): single-stage E2E stereo VisionSimba actor
-      (2x 24x24 RGB eyes + pose + proprio + goal, zero LiDAR in actor) trained via
-      TemporalGeometry reach/dwell HazardCritics + negated collision & fall
-      HazardCritics composed with PolicyExtractor.
+  Phase 2A (survival_rl): deep 24-layer ResidualNormedMLP reach HazardCritics +
+      8-layer collision & fall HazardCritics with Survival Bellman bootstrapping and
+      PolicyExtractor (64-candidate AWR + direct + anti-stall specs) training a
+      16-layer privileged LiDAR teacher.
+  Phase 2B (survival_rl + VisionSimba): pure stereo VisionSimba (4x 24x24 RGB eyes
+      with 2-step temporal history + pose + proprio + goal, zero LiDAR at inference)
+      with a deep 12-layer ResidualNormedMLP head, trained via DAgger + auxiliary
+      visual-to-clearance geometry loss + PolicyExtractor fine-tuning against the
+      converged Stage 2A HazardCritics with MuJoCo<->WebGL RGB domain randomization.
 """
 
 from __future__ import annotations
@@ -55,7 +60,7 @@ from tqdm import tqdm
 from memmap_replay_buffer import ReplayBuffer
 from torch_einops_utils import cast_tensor, frozen, safe_cat, temp_eval, tree_map_tensor_to_device
 from torch_einops_utils.shape import default, divisible_by, exists
-from x_mlps_pytorch import MLP, VisionSimba
+from x_mlps_pytorch import MLP, ResidualNormedMLP, VisionSimba
 from x_mlps_pytorch.normed_mlp import MLP as NormedMLP
 
 from survival_rl import ExtractionSpec, HazardCritic, PolicyExtractor
@@ -79,8 +84,9 @@ ROBOT_RADIUS, GOAL_RADIUS, GOAL_SCALE = 0.088, 0.20, 1.60
 N_RAYS, LIDAR_MAX_RANGE = 36, 2.00
 DIM_POSE, DIM_PROPRIO_NAV, DIM_EVENT = 4, 5, 7
 DIM_CRITIC_OBS = DIM_POSE + DIM_PROPRIO_NAV + N_RAYS
+DIM_CRITIC_AUG = DIM_CRITIC_OBS + N_RAYS  # +36 exponential proximity features
 
-VISION_VIEWS, VISION_C, VISION_H, VISION_W = 2, 3, 24, 24
+VISION_VIEWS, VISION_HIST, VISION_C, VISION_H, VISION_W = 2, 2, 3, 24, 24
 VISION_SHAPE = (VISION_VIEWS, VISION_C, VISION_H, VISION_W)
 STEREO_BASELINE, CAM_FWD_OFFSET, CAM_HEIGHT = 0.07, 0.05, 0.21
 CAM_FOVY, CAM_ELEV_DEG = 100.0, -25.0
@@ -90,6 +96,7 @@ GRID_NX, GRID_NY = int(round(APT_W / GRID_RES)), int(round(APT_H / GRID_RES))
 RAY_ANGLES = np.linspace(0., 2. * math.pi, N_RAYS, endpoint = False, dtype = np.float64)
 RAY_COS, RAY_SIN = np.cos(RAY_ANGLES), np.sin(RAY_ANGLES)
 RAY_GROUPS = np.array([1, 0, 0, 0, 1, 0], np.uint8)
+_MULTIRAY_HAS_NORMAL = 'normal:' in (mujoco.mj_multiRay.__doc__ or '')
 
 POOL_CAP = dict(walls = 28, floor_patches = 16, vis_boxes = 112, vis_cyls = 36, col_boxes = 36, col_cyls = 14, clutter_boxes = 18, clutter_cyls = 10, clutter_spheres = 6, markers = 16)
 ADJ_ROOMS = dict(living = ('kitchen', 'study'), kitchen = ('living', 'bedroom'), bedroom = ('kitchen', 'study', 'closet'), study = ('living', 'bedroom', 'bathroom'), bathroom = ('study',), closet = ('bedroom',))
@@ -115,6 +122,16 @@ def step_opt(opt, loss: Tensor, params = None, max_norm: float = 1.):
 
 def yaw_quat(yaw: float) -> list[float]:
     return [math.cos(0.5 * yaw), 0., 0., math.sin(0.5 * yaw)]
+
+def bind_gl_ctx(renderer):
+    gl_ctx = getattr(renderer, '_gl_context', None)
+    if exists(gl_ctx):
+        gl_ctx.make_current()
+
+def close_renderer(renderer):
+    if exists(renderer):
+        bind_gl_ctx(renderer)  # bind own GL context before freeing mjrContext so another Renderer's FBO stays intact
+        renderer.close()
 
 def microduck_dir() -> Path:
     rel, here = Path('microduck_rl/src/mjlab_microduck/robot/microduck'), Path(__file__).resolve().parent
@@ -483,10 +500,11 @@ def _set_static_geom(model: mujoco.MjModel, gid: int, item, data: mujoco.MjData 
         pos, quat, sz, rb, bb = [0., 0., -5.], [1., 0., 0., 0.], [0.005, 0.005, 0.005], 0.01, [0.005, 0.005, 0.005]
     elif isinstance(item, BoxGeom):
         pos, quat, sz, rb, bb = [item.cx, item.cy, item.cz], yaw_quat(item.yaw), [item.sx, item.sy, item.sz], math.sqrt(item.sx ** 2 + item.sy ** 2 + item.sz ** 2), [item.sx, item.sy, item.sz]
-        model.geom_rgba[gid] = item.rgba
+        # Keep group-4 collision envelopes opaque (alpha=1) so mj_multiRay hits them; group 4 is hidden in all renderers.
+        model.geom_rgba[gid] = (*item.rgba[:3], 1.) if int(model.geom_group[gid]) == 4 else item.rgba
     else:
         pos, quat, sz, rb, bb = [item.cx, item.cy, item.cz], [1., 0., 0., 0.], [item.r, item.half_h, 0.], math.hypot(item.r, item.half_h), [item.r, item.r, item.half_h]
-        model.geom_rgba[gid] = item.rgba
+        model.geom_rgba[gid] = (*item.rgba[:3], 1.) if int(model.geom_group[gid]) == 4 else item.rgba
     if mid >= 0:
         model.body_pos[bid], model.body_quat[bid] = pos, quat
         if exists(data):
@@ -605,9 +623,8 @@ class MicroDuckApartmentEnv:
         self.layout, self.step_count, self.kin = None, 0, {}
 
     def close(self):
-        if exists(self._stereo_renderer):
-            self._stereo_renderer.close()
-            self._stereo_renderer = None
+        close_renderer(self._stereo_renderer)
+        self._stereo_renderer = None
 
     def load_layout(self, layout_seed: int, clutter_seed: int | None = None) -> ApartmentLayout:
         lay = self.layout = generate_apartment(layout_seed, num_clutter_range = self.clutter_range, clutter_seed = clutter_seed)
@@ -646,7 +663,11 @@ class MicroDuckApartmentEnv:
     def _lidar_36(self) -> np.ndarray:
         k = self.kin
         vec = np.stack((k['cy'] * RAY_COS - k['sy'] * RAY_SIN, k['sy'] * RAY_COS + k['cy'] * RAY_SIN, np.zeros_like(RAY_COS)), -1).ravel()
-        mujoco.mj_multiRay(self.model, self.data, np.array([k['x'], k['y'], 0.06], np.float64), vec, RAY_GROUPS, 1, TRUNK_BODY, self._ray_gid, self._ray_dist, N_RAYS, LIDAR_MAX_RANGE)
+        pnt = np.array([k['x'], k['y'], 0.06], np.float64)
+        if _MULTIRAY_HAS_NORMAL:
+            mujoco.mj_multiRay(self.model, self.data, pnt, vec, RAY_GROUPS, 1, TRUNK_BODY, self._ray_gid, self._ray_dist, None, N_RAYS, LIDAR_MAX_RANGE)
+        else:
+            mujoco.mj_multiRay(self.model, self.data, pnt, vec, RAY_GROUPS, 1, TRUNK_BODY, self._ray_gid, self._ray_dist, N_RAYS, LIDAR_MAX_RANGE)
         d = np.where(self._ray_dist >= 0., self._ray_dist, LIDAR_MAX_RANGE)
         return np.clip((d - ROBOT_RADIUS) / (LIDAR_MAX_RANGE - ROBOT_RADIUS), 0., 1.).astype(np.float32)
 
@@ -661,6 +682,7 @@ class MicroDuckApartmentEnv:
         self.data.mocap_quat[self.stereo_rig_mid] = yaw_quat(math.atan2(k['sy'], k['cy']))
         mujoco.mj_kinematics(self.model, self.data)
         mujoco.mj_camlight(self.model, self.data)
+        bind_gl_ctx(self._stereo_renderer)
         views = []
         for cam in ('stereo_left', 'stereo_right'):
             self._stereo_renderer.update_scene(self.data, camera = cam, scene_option = self._stereo_opt)
@@ -733,6 +755,7 @@ class MicroDuckApartmentEnv:
             if exists(renderer) and exists(frames) and divisible_by(sub, render_stride):
                 if follow_cam and exists(camera):
                     camera.lookat[:] = [self.kin['x'], self.kin['y'], 0.10]
+                bind_gl_ctx(renderer)
                 renderer.update_scene(self.data, camera = camera, scene_option = self._view_opt)
                 fr = renderer.render().copy()
                 if exists(pip_stereo):
@@ -751,9 +774,9 @@ class MicroDuckApartmentEnv:
         self.step_count += 1
         return (*self._obs_pose_stereo(), fell, (self.step_count >= self.horizon) and not (fell or (hit_obs and fail_on_collision)), hit_obs)
 
-def _apt_worker(conn, ckpt_str: str, horizon: int, clutter_range, fixed_layout_seed, randomize_clutter: bool, seed: int):
+def _apt_worker(conn, ckpt_str: str, horizon: int, clutter_range, fixed_layout_seed, randomize_clutter: bool, render_stereo: bool, seed: int):
     torch.set_num_threads(1)
-    env = MicroDuckApartmentEnv(LearnedCommandWalker(Path(ckpt_str)), horizon = horizon, clutter_range = clutter_range, fixed_layout_seed = fixed_layout_seed, randomize_clutter = randomize_clutter, seed = seed)
+    env = MicroDuckApartmentEnv(LearnedCommandWalker(Path(ckpt_str)), horizon = horizon, clutter_range = clutter_range, fixed_layout_seed = fixed_layout_seed, randomize_clutter = randomize_clutter, render_stereo = render_stereo, seed = seed)
     conn.send('ready')
     try:
         while (msg := conn.recv())[0] != 'close':
@@ -765,18 +788,19 @@ def _apt_worker(conn, ckpt_str: str, horizon: int, clutter_range, fixed_layout_s
                 conn.send(env.step(act, fail_on_collision = strict_col))
             else:
                 cur_r = env.room_of(env.kin['x'], env.kin['y'])
-                conn.send(env.sample_cross_room_pair(start_room = cur_r, prefer_adj = 0.60)[3])
+                prefer_adj = float(payload) if exists(payload) else 0.35
+                conn.send(env.sample_cross_room_pair(start_room = cur_r, prefer_adj = prefer_adj)[3])
     finally:
         env.close()
         conn.close()
 
 class SubprocApartmentVecEnv:
-    def __init__(self, ckpt: Path, num_envs: int, horizon: int, clutter_range, fixed_layout_seed, randomize_clutter: bool, seed: int):
+    def __init__(self, ckpt: Path, num_envs: int, horizon: int, clutter_range, fixed_layout_seed, randomize_clutter: bool, seed: int, *, render_stereo: bool = True):
         ctx = mp.get_context('spawn')
         self.conns, self.procs = [], []
         for i in range(num_envs):
             p, c = ctx.Pipe()
-            proc = ctx.Process(target = _apt_worker, args = (c, str(ckpt), horizon, clutter_range, fixed_layout_seed, randomize_clutter, seed + 100 * i), daemon = True)
+            proc = ctx.Process(target = _apt_worker, args = (c, str(ckpt), horizon, clutter_range, fixed_layout_seed, randomize_clutter, render_stereo, seed + 100 * i), daemon = True)
             proc.start()
             c.close()
             self.conns.append(p)
@@ -804,8 +828,8 @@ class SubprocApartmentVecEnv:
         obs, poses, stereos, fells, truncs, hits = zip(*(p.recv() for p in self.conns))
         return np.stack(obs), np.stack(poses), np.stack(stereos), np.asarray(fells, bool), np.asarray(truncs, bool), np.asarray(hits, bool)
 
-    def next_goal(self, i: int) -> np.ndarray:
-        self.conns[i].send(('next_goal', None))
+    def next_goal(self, i: int, prefer_adj: float = 0.35) -> np.ndarray:
+        self.conns[i].send(('next_goal', prefer_adj))
         return self.conns[i].recv()
 
     def close(self):
@@ -818,31 +842,98 @@ class SubprocApartmentVecEnv:
         for proc in self.procs:
             proc.join(timeout = 2.)
 
-# stereo VisionSimba actor & composed Survival-RL hazard critics
+# stereo VisionSimba actor, deep LiDAR teacher & composed Survival-RL hazard critics
+
+def augment_critic_obs(obs: Tensor) -> Tensor:
+    """Append 36 exponential proximity features exp(-clearance / 0.25m) to sharply resolve near-obstacle geometry."""
+    lidar = obs[..., DIM_POSE + DIM_PROPRIO_NAV:]
+    clr = lidar * (LIDAR_MAX_RANGE - ROBOT_RADIUS)
+    return safe_cat((obs, torch.exp(-clr / 0.25)), dim = -1)
 
 def stereo_to_float(u8: Tensor, augment: bool = False) -> Tensor:
     x = u8.float() * (2. / 255.) - 1.
     if augment:
         b = x.shape[0]
-        s = torch.empty((b, 1, 1, 1, 1), device = x.device, dtype = x.dtype).uniform_(0.92, 1.08)
-        t = torch.empty((b, 1, 1, 1, 1), device = x.device, dtype = x.dtype).uniform_(-0.06, 0.06)
-        x = (x * s + t).clamp(-1., 1.)
+        # Consistent global + per-channel lighting/tint jitter on 80% of samples (preserves stereo disparity, bridges MuJoCo<->WebGL)
+        mask = (torch.rand((b, 1, 1, 1, 1), device = x.device) < 0.80).to(x.dtype)
+        g_scale = torch.empty((b, 1, 1, 1, 1), device = x.device, dtype = x.dtype).uniform_(0.82, 1.18)
+        g_bias = torch.empty((b, 1, 1, 1, 1), device = x.device, dtype = x.dtype).uniform_(-0.10, 0.10)
+        c_scale = torch.empty((b, 1, 3, 1, 1), device = x.device, dtype = x.dtype).uniform_(0.90, 1.10)
+        c_bias = torch.empty((b, 1, 3, 1, 1), device = x.device, dtype = x.dtype).uniform_(-0.05, 0.05)
+        x_aug = (x * g_scale * c_scale + g_bias + c_bias + torch.randn_like(x) * 0.025).clamp(-1., 1.)
+        x = mask * x_aug + (1. - mask) * x
     return x
 
-class StereoVisionApartmentActor(nn.Module):
-    def __init__(self, dim_state_in: int = DIM_POSE + DIM_PROPRIO_NAV, dim_event: int = DIM_EVENT, dim_hidden: int = 256, num_views: int = VISION_VIEWS):
+class DeepLidarTeacher(nn.Module):
+    def __init__(self, dim_obs: int = DIM_CRITIC_AUG, dim_event: int = DIM_EVENT, dim: int = 256, depth: int = 16):
         super().__init__()
-        self.dim_state_in, self.num_views = dim_state_in, num_views
-        self.vision = VisionSimba(dim = 32, channels = VISION_C, dim_out = 64, depth = 2, expansion_factor = 2., dim_proj = 16, image_size = (VISION_H, VISION_W), downsample_factor = 4, coord_conv = True, num_views = num_views, share_params = True, view_embed_mode = 'add', combine_views = 'concat')
-        self.vis_norm = nn.RMSNorm(self.vision.dim_out)
-        self.state_enc = nn.Sequential(nn.Linear(dim_state_in + dim_event, 128), nn.SiLU(), nn.RMSNorm(128))
-        self.net = MLP(self.vision.dim_out + 128, dim_hidden, dim_hidden, DIM_CMD, activation = nn.SiLU())
+        self.net = ResidualNormedMLP(dim = dim, depth = depth, residual_every = 4, dim_in = dim_obs + dim_event, dim_out = DIM_CMD, activation = nn.SiLU())
 
-    def act_from_vision(self, state_onboard: Tensor, stereo_rgb: Tensor, event: Tensor) -> Tensor:
+    def forward(self, obs_aug: Tensor, event: Tensor) -> Tensor:
+        return self.net(safe_cat((obs_aug, event), dim = -1)).tanh()
+
+class StereoVisionApartmentActor(nn.Module):
+    """Pure stereo VisionSimba + deep ResidualNormedMLP navigator (ZERO LiDAR at deployment)."""
+
+    def __init__(
+        self,
+        dim_state_in: int = DIM_POSE + DIM_PROPRIO_NAV,
+        dim_event: int = DIM_EVENT,
+        vision_hist: int = VISION_HIST,
+        dim_vis: int = 48,
+        depth_vis: int = 3,
+        dim_vis_out: int = 64,
+        dim_state_emb: int = 128,
+        dim_hidden: int = 256,
+        depth_head: int = 12,
+        num_views: int | None = None,
+        legacy_mlp: bool = False,
+    ):
+        super().__init__()
+        self.dim_state_in = dim_state_in
+        self.num_views = default(num_views, VISION_VIEWS * vision_hist)
+        self.vision_hist = max(1, self.num_views // VISION_VIEWS)
+        self.vision = VisionSimba(
+            dim = dim_vis, channels = VISION_C, dim_out = dim_vis_out, depth = depth_vis,
+            expansion_factor = 2., dim_proj = 16, image_size = (VISION_H, VISION_W),
+            downsample_factor = 4, coord_conv = True, num_views = self.num_views,
+            share_params = True, view_embed_mode = 'add', combine_views = 'concat',
+        )
+        self.vis_norm = nn.RMSNorm(self.vision.dim_out)
+        self.state_enc = nn.Sequential(nn.Linear(dim_state_in + dim_event, dim_state_emb), nn.SiLU(), nn.RMSNorm(dim_state_emb))
+        if legacy_mlp:
+            self.net = MLP(self.vision.dim_out + dim_state_emb, dim_hidden, dim_hidden, DIM_CMD, activation = nn.SiLU())
+        else:
+            self.net = ResidualNormedMLP(dim = dim_hidden, depth = depth_head, residual_every = 4, dim_in = self.vision.dim_out + dim_state_emb, dim_out = DIM_CMD, activation = nn.SiLU())
+
+    @classmethod
+    def from_checkpoint(cls, saved: dict) -> StereoVisionApartmentActor:
+        sd = saved['actor']
+        n_views = int(sd['vision.view_embed'].shape[0])
+        dim_vis = int(sd['vision.stem.1.weight'].shape[0])
+        depth_vis = sum(1 for k in sd if k.startswith('vision.blocks.') and k.endswith('.1.weight'))
+        dim_vis_out = int(sd['vision.pool.bias'].shape[0])
+        dim_state_emb = int(sd['state_enc.0.weight'].shape[0])
+        legacy_mlp = 'net.proj_in.weight' not in sd
+        dim_hidden = int(sd['net.layers.0.0.weight'].shape[0]) if legacy_mlp else int(sd['net.proj_in.weight'].shape[0])
+        depth_head = 2 if legacy_mlp else sum(1 for k in sd if k.startswith('net.layers.') and k.endswith('.0.weight'))
+        actor = cls(
+            vision_hist = max(1, n_views // VISION_VIEWS), num_views = n_views,
+            dim_vis = dim_vis, depth_vis = depth_vis, dim_vis_out = dim_vis_out,
+            dim_state_emb = dim_state_emb, dim_hidden = dim_hidden, depth_head = depth_head,
+            legacy_mlp = legacy_mlp,
+        )
+        actor.load_state_dict(sd)
+        return actor
+
+    def act_from_vision(self, state_onboard: Tensor, stereo_rgb: Tensor, event: Tensor, return_vis_feat: bool = False):
         if event.shape[-1] == 2:
             pose = torch.stack((state_onboard[..., 0] * POS_SCALE_X, state_onboard[..., 1] * POS_SCALE_Y, state_onboard[..., 2], state_onboard[..., 3]), -1)
             event = world_goal_to_event(pose, torch.stack((event[..., 0] * POS_SCALE_X, event[..., 1] * POS_SCALE_Y), -1))
-        return self.net(safe_cat((self.vis_norm(self.vision(stereo_rgb)), self.state_enc(safe_cat((state_onboard, event), -1))), -1)).tanh()
+        v = self.vis_norm(self.vision(stereo_rgb))
+        s = self.state_enc(safe_cat((state_onboard, event), -1))
+        act = self.net(safe_cat((v, s), -1)).tanh()
+        return (act, v) if return_vis_feat else act
 
     def forward(self, joint_state: Tensor, event: Tensor) -> Tensor:
         return self.act_from_vision(joint_state[..., :self.dim_state_in], joint_state[..., DIM_CRITIC_OBS:].unflatten(-1, (self.num_views, VISION_C, VISION_H, VISION_W)), event)
@@ -856,15 +947,29 @@ class _StereoBatchActorAdapter(nn.Module):
         return self.actor.act_from_vision(critic_state[..., :self.actor.dim_state_in], self._stereo, event)
 
 class _SafeComposedCritic(nn.Module):
-    def __init__(self, reach_c, col_c, fall_c, col_w: float = 2.0, fall_w: float = 1.5):
+    """Hinged Survival-RL reach + collision-hazard + fall-hazard critic with optional anti-stall shaping away from goal."""
+
+    def __init__(self, reach_c, col_c, fall_c, col_gamma: float, col_horizon: int, fall_gamma: float, fall_horizon: int,
+                 col_pen: float = 55.0, fall_pen: float = 115.0, col_tol: float = 0.018, fall_tol: float = 0.008,
+                 min_move_a0: float = -0.55, stall_pen: float = 18.0):
         super().__init__()
-        self.reach_c, self.col_c, self.fall_c, self.col_w, self.fall_w = nn.ModuleList(reach_c), nn.ModuleList(col_c), nn.ModuleList(fall_c), col_w, fall_w
+        self.reach_c, self.col_c, self.fall_c = nn.ModuleList(reach_c), nn.ModuleList(col_c), nn.ModuleList(fall_c)
+        self.col_max = sum(col_gamma ** i for i in range(col_horizon))
+        self.fall_max = sum(fall_gamma ** i for i in range(fall_horizon))
+        self.col_pen, self.fall_pen, self.col_tol, self.fall_tol = col_pen, fall_pen, col_tol, fall_tol
+        self.min_move_a0, self.stall_pen = min_move_a0, stall_pen
 
     def forward(self, state: Tensor, actions: Tensor, event = None, return_values: bool = True, **kwargs):
         vr = torch.stack([c(state, actions, event, return_values = True) for c in self.reach_c]).min(0).values
         vc = torch.stack([-c(state, actions, None, return_values = True) for c in self.col_c]).min(0).values
         vf = torch.stack([-c(state, actions, None, return_values = True) for c in self.fall_c]).min(0).values
-        return vr + self.col_w * vc + self.fall_w * vf
+        col_risk = (1. - vc / self.col_max).clamp(0., 1.)
+        fall_risk = (1. - vf / self.fall_max).clamp(0., 1.)
+        val = vr - self.col_pen * F.relu(col_risk - self.col_tol) - self.fall_pen * F.relu(fall_risk - self.fall_tol)
+        if exists(event) and self.stall_pen > 0.:
+            far = (event[..., 4] > 0.22).to(val.dtype)
+            val = val - self.stall_pen * far * F.relu(self.min_move_a0 - actions[..., 0])
+        return val
 
 # visualization & strict zero-collision cross-room evaluation
 
@@ -898,9 +1003,13 @@ def draw_apartment_topdown(ax, layout: ApartmentLayout, traj_xy = None, waypoint
     ax.set_yticks([])
 
 @torch.no_grad()
-def eval_apartment_policy(env: MicroDuckApartmentEnv, actor: StereoVisionApartmentActor, device: torch.device, *, layout_seed: int = 10_000, num_cross_room: int = 12, cross_max_steps: int = 140, tour_max_steps: int = 340, video_dir: Path | None = None, render_tour_video: bool = True, video_tag: str | None = None, show_progress: bool = False, progress_desc: str = '[P2] Evaluating', progress_leave: bool = True) -> dict:
+def eval_apartment_policy(env: MicroDuckApartmentEnv, actor: StereoVisionApartmentActor | DeepLidarTeacher, device: torch.device, *, layout_seed: int = 10_000, num_cross_room: int = 18, cross_max_steps: int = 140, tour_max_steps: int = 340, video_dir: Path | None = None, render_tour_video: bool = True, video_tag: str | None = None, show_progress: bool = False, progress_desc: str = '[P2] Evaluating', progress_leave: bool = True) -> dict:
+    is_vision = isinstance(actor, StereoVisionApartmentActor)
+    use_hist = is_vision and actor.vision_hist >= 2
+
     def run_ep(cseed: int, waypoints: np.ndarray, start_xy: np.ndarray, start_yaw: float, max_steps: int, render = False, follow = False, stride = 4):
         obs, pose, stereo, _ = env.reset(layout_seed = layout_seed, clutter_seed = cseed, start_xy = start_xy, start_yaw = start_yaw, sample_training_goal = False)
+        prev_stereo = stereo.copy()
         renderer = mujoco.Renderer(env.model, height = 540, width = 720) if render else None
         cam = mujoco.MjvCamera()
         cam.type, cam.distance, cam.azimuth, cam.elevation = mujoco.mjtCamera.mjCAMERA_FREE, (1.65 if follow else 5.10), (130. if follow else 128.), (-36. if follow else -54.)
@@ -916,7 +1025,12 @@ def eval_apartment_policy(env: MicroDuckApartmentEnv, actor: StereoVisionApartme
                     if k < len(waypoints):
                         env.model.geom_rgba[gid] = [0.20, 0.85, 0.38, 0.65] if k < wp_i else ([1.0, 0.78, 0.10, 0.94] if k == wp_i else [0.18, 0.74, 1.0, 0.58])
             ev = world_goal_to_event(cast_tensor(pose, device = device)[None], cast_tensor(waypoints[wp_i], device = device)[None])
-            act = actor.act_from_vision(cast_tensor(obs[:actor.dim_state_in], device = device)[None], stereo_to_float(cast_tensor(stereo, dtype = torch.uint8, device = device)[None]), ev)[0].cpu().numpy()
+            if is_vision:
+                st_in = np.concatenate((stereo, prev_stereo), axis = 0) if use_hist else stereo
+                act = actor.act_from_vision(cast_tensor(obs[:actor.dim_state_in], device = device)[None], stereo_to_float(cast_tensor(st_in, dtype = torch.uint8, device = device)[None]), ev)[0].cpu().numpy()
+            else:
+                act = actor(augment_critic_obs(cast_tensor(obs, device = device)[None]), ev)[0].cpu().numpy()
+            prev_stereo = stereo.copy()
             obs, pose, stereo, term, _, hit = env.step(act, renderer = renderer, camera = cam, frames = frames if render else None, follow_cam = follow, pip_stereo = stereo if render else None, render_stride = stride, fail_on_collision = True)
             traj.append(pose[:2].copy())
             if hit:
@@ -931,8 +1045,7 @@ def eval_apartment_policy(env: MicroDuckApartmentEnv, actor: StereoVisionApartme
                 reached, dwell = True, dwell + 1
                 if len(waypoints) == 1 and dwell >= 6:
                     break
-        if exists(renderer):
-            renderer.close()
+        close_renderer(renderer)
         return dict(reached = reached, dwell = dwell, first_reach = first_r, dist = float(np.linalg.norm(pose[:2] - dest)), fell = fell, collided = collided, wp_progress = (wp_i + int(reached)) / max(1, len(waypoints)), traj = np.asarray(traj, np.float32), frames = frames, layout = env.layout, waypoints = waypoints)
 
     erng, rnames, cross = np.random.default_rng(77_777), ['living', 'kitchen', 'bedroom', 'study', 'bathroom', 'closet'], []
@@ -973,8 +1086,9 @@ def eval_apartment_policy(env: MicroDuckApartmentEnv, actor: StereoVisionApartme
                         frames.extend(run_ep(dr['cseed'], dr['goal_xy'][None], dr['start_xy'], dr['start_yaw'], max_st, render = True, stride = 5)['frames'])
                     save_media(frames, video_dir / f'{pfx}{name}')
 
-            fig, axes = plt.subplots(3, 4, figsize = (16., 9.2), dpi = 130)
-            for ax, cs in zip(axes.flat, cross[:12]):
+            cols = 6 if len(cross) >= 18 else 4
+            fig, axes = plt.subplots(3, cols, figsize = (3.8 * cols, 9.2), dpi = 130)
+            for ax, cs in zip(axes.flat, cross[:3 * cols]):
                 nc = len(cs['layout'].clutter_boxes) + len(cs['layout'].clutter_cyls) + len(cs['layout'].clutter_spheres)
                 st = f'ZERO-COL OK ({cs["first_reach"]}st)' if cs['reached'] else ('COLLIDED' if cs['collided'] else ('FELL' if cs['fell'] else f'd={cs["dist"]:.2f}m'))
                 draw_apartment_topdown(ax, cs['layout'], cs['traj'], cs['waypoints'], f'{cs["route_label"]} ({nc} lit) | {st}')
@@ -994,227 +1108,448 @@ def eval_apartment_policy(env: MicroDuckApartmentEnv, actor: StereoVisionApartme
         route_summary = [(x['route_label'], x['reached'], x['collided'], x['fell']) for x in cross],
     )
 
-# phase 2 - E2E Stereo VisionSimba + Survival-RL TemporalGeometry training (fail-on-first-collision)
+# phase 2 - Two-stage deep Survival-RL -> pure Stereo VisionSimba training (fail-on-first-collision)
 
-def _save_ckpt(path: Path, actor_sd: dict, walker_ckpt: Path, layout_seed: int, clutter_range):
+def _save_ckpt(path: Path, actor_sd: dict, walker_ckpt: Path, layout_seed: int, clutter_range, *, vision_hist: int = VISION_HIST):
     path.parent.mkdir(parents = True, exist_ok = True)
     torch.save(dict(actor = actor_sd, walker_ckpt = str(walker_ckpt), layout_seed = layout_seed, clutter_range = clutter_range, actor_type = 'det_tanh_v2',
-                    vision_shape = VISION_SHAPE, vision_views = VISION_VIEWS, vision_hist = 1, stereo_baseline = STEREO_BASELINE, cam_fwd_offset = CAM_FWD_OFFSET,
+                    vision_shape = VISION_SHAPE, vision_views = VISION_VIEWS * vision_hist, vision_hist = vision_hist, stereo_baseline = STEREO_BASELINE, cam_fwd_offset = CAM_FWD_OFFSET,
                     cam_height = CAM_HEIGHT, cam_fovy = CAM_FOVY, cam_elev_deg = CAM_ELEV_DEG, goal_scale = GOAL_SCALE, pos_scale_x = POS_SCALE_X, pos_scale_y = POS_SCALE_Y), path)
 
 def train_phase2_apartment(
     walker_ckpt: Path, out_dir: Path, *, device: torch.device,
-    iterations: int = 120, strict_col_start: int = 45, num_envs: int = 10, horizon: int = 110, warmup: int = 8, grad_steps: int = 32,
-    replay_capacity: int = 1536, batch_episodes: int = 16, queries_per_ep: int = 16,
-    dwell_steps: int = 2, col_horizon: int = 5, fall_horizon: int = 8,
-    gamma: float = 0.975, col_gamma: float = 0.65, fall_gamma: float = 0.65,
-    num_candidates: int = 24, awr_col_weight: float = 6.0, awr_fall_weight: float = 1.5,
-    lr_critic: float = 1e-3, lr_actor: float = 3e-4, col_avoid_lr_scale: float = 0.015, fall_avoid_lr_scale: float = 0.003,
+    iterations: int = 105, stage2b_iters: int = 55, strict_col_start: int = 22, num_envs: int = 8, horizon: int = 140,
+    warmup: int = 6, boot_start_it: int = 10, grad_steps: int = 56,
+    replay_capacity: int = 2200, batch_episodes: int = 16, queries_per_ep: int = 16,
+    dwell_steps: int = 2, col_horizon: int = 4, fall_horizon: int = 5,
+    gamma: float = 0.985, col_gamma: float = 0.70, fall_gamma: float = 0.70,
+    num_candidates: int = 64, lr_critic: float = 6e-4, lr_actor: float = 2.5e-4,
     clutter_min: int = 10, clutter_max: int = 16, fixed_layout_seed: int | None = 10_000, randomize_clutter: bool = True,
-    eval_every: int = 30, render_video: bool = True, seed: int = 0,
+    eval_every: int = 15, render_video: bool = True, seed: int = 0,
 ) -> dict:
     torch.manual_seed(seed)
     np.random.seed(seed)
     rng, clutter_range, eval_seed = np.random.default_rng(seed), (clutter_min, clutter_max), int(default(fixed_layout_seed, 10_000))
-    print(f'[Phase 2 — survival_rl Real-Physics + Fail-on-Collision + Stereo VisionSimba] 2x{VISION_H}x{VISION_W} RGB ({iterations} iters, strict@{strict_col_start}, apt #{eval_seed}, clutter={clutter_min}-{clutter_max}, col_w={awr_col_weight}, device={device})', flush = True)
+    t0 = time.perf_counter()
 
-    vec_env = SubprocApartmentVecEnv(walker_ckpt, num_envs, horizon, clutter_range, fixed_layout_seed, randomize_clutter, seed + 1000)
-    eval_env = MicroDuckApartmentEnv(LearnedCommandWalker(walker_ckpt), horizon = 360, clutter_range = clutter_range, fixed_layout_seed = fixed_layout_seed, randomize_clutter = randomize_clutter, seed = seed + 9000)
+    # stage 2a - deep 24-layer survival-rl critics + 16-layer privileged lidar teacher
 
-    actor = StereoVisionApartmentActor().to(device)
-    ema_actor = EMA(actor, beta = 0.99, include_online_model = False, update_after_step = 0, update_every = 1).to(device)
-    critics = nn.ModuleList([HazardCritic(dim = 256, depth = 2, dim_state = DIM_CRITIC_OBS, num_actions = DIM_CMD, pred_time_bins = horizon, dim_event = 2, discount_factor = gamma, attn_residual = False, temporal_geometry = True, time_loss_weight = 0.5, separation_loss_weight = 0.5, separation_goal_eps = 0.12) for _ in range(2)]).to(device)
-    col_critics = nn.ModuleList([HazardCritic(dim = 192, depth = 2, dim_state = DIM_CRITIC_OBS, num_actions = DIM_CMD, pred_time_bins = col_horizon, condition_on_event = False, discount_factor = col_gamma, attn_residual = False) for _ in range(2)]).to(device)
-    fall_critics = nn.ModuleList([HazardCritic(dim = 192, depth = 2, dim_state = DIM_CRITIC_OBS, num_actions = DIM_CMD, pred_time_bins = fall_horizon, condition_on_event = False, discount_factor = fall_gamma, attn_residual = False) for _ in range(2)]).to(device)
-    mk_ema = lambda mods: nn.ModuleList([EMA(c, beta = 0.985, include_online_model = False, update_after_step = 0, update_every = 1) for c in mods]).to(device)
-    ema_c, ema_col, ema_fall = mk_ema(critics), mk_ema(col_critics), mk_ema(fall_critics)
+    print(f'[Phase 2A — survival_rl Deep 24L Critics + 16L Teacher] ({iterations} iters, strict@{strict_col_start}, apt #{eval_seed}, clutter={clutter_min}-{clutter_max}, device={device})', flush = True)
+    vec_env = SubprocApartmentVecEnv(walker_ckpt, num_envs, horizon, clutter_range, fixed_layout_seed, randomize_clutter, seed + 1000, render_stereo = False)
+    eval_env_2a = MicroDuckApartmentEnv(LearnedCommandWalker(walker_ckpt), horizon = 360, clutter_range = clutter_range, fixed_layout_seed = fixed_layout_seed, randomize_clutter = randomize_clutter, render_stereo = False, seed = seed + 9000)
+
+    teacher = DeepLidarTeacher(dim = 256, depth = 16).to(device)
+    ema_teacher = EMA(teacher, beta = 0.985, include_online_model = False, update_after_step = 0, update_every = 1).to(device)
+    critics = nn.ModuleList([HazardCritic(dim = 256, depth = 24, dim_state = DIM_CRITIC_AUG, num_actions = DIM_CMD, pred_time_bins = horizon, dim_event = DIM_EVENT, discount_factor = gamma, attn_residual = False, temporal_geometry = False) for _ in range(2)]).to(device)
+    col_critics = nn.ModuleList([HazardCritic(dim = 192, depth = 8, dim_state = DIM_CRITIC_AUG, num_actions = DIM_CMD, pred_time_bins = col_horizon, condition_on_event = False, discount_factor = col_gamma, attn_residual = False) for _ in range(2)]).to(device)
+    fall_critics = nn.ModuleList([HazardCritic(dim = 192, depth = 8, dim_state = DIM_CRITIC_AUG, num_actions = DIM_CMD, pred_time_bins = fall_horizon, condition_on_event = False, discount_factor = fall_gamma, attn_residual = False) for _ in range(2)]).to(device)
+
+    mk_ema = lambda mods, b: nn.ModuleList([EMA(c, beta = b, include_online_model = False, update_after_step = 0, update_every = 1) for c in mods]).to(device)
+    ema_c, ema_col, ema_fall = mk_ema(critics, 0.98), mk_ema(col_critics, 0.98), mk_ema(fall_critics, 0.98)
 
     c_params = list(critics.parameters()) + list(col_critics.parameters()) + list(fall_critics.parameters())
     c_opt = AdamW(c_params, lr = lr_critic, weight_decay = 1e-4)
-    c_sched = CosineAnnealingLR(c_opt, T_max = max(1, iterations - warmup), eta_min = lr_critic * 0.2)
+    c_sched = CosineAnnealingLR(c_opt, T_max = max(1, iterations - warmup), eta_min = lr_critic * 0.12)
 
-    actor_adapter = _StereoBatchActorAdapter(actor)
-    safe_composed = _SafeComposedCritic(tuple(e.ema_model for e in ema_c), tuple(e.ema_model for e in ema_col), tuple(e.ema_model for e in ema_fall), awr_col_weight, awr_fall_weight)
-    awr_kw = dict(num_candidates = num_candidates, candidate_noise_std = 0.35, candidate_uniform_frac = 0.30, candidate_temp = 2.5) if num_candidates > 1 else None
-    extractor = PolicyExtractor(actor_adapter, specs = [
-        ExtractionSpec(critic = safe_composed, negate = False, weight = 1., name = 'reach_dwell_safe', extract_kwargs = awr_kw),
-        ExtractionSpec(critic = tuple(e.ema_model for e in ema_col), negate = True, weight = 1., lr = lr_actor * col_avoid_lr_scale, name = 'avoid_collision'),
-        ExtractionSpec(critic = tuple(e.ema_model for e in ema_fall), negate = True, weight = 1., lr = lr_actor * fall_avoid_lr_scale, name = 'avoid_fall'),
+    safe_composed = _SafeComposedCritic(
+        tuple(e.ema_model for e in ema_c), tuple(e.ema_model for e in ema_col), tuple(e.ema_model for e in ema_fall),
+        col_gamma, col_horizon, fall_gamma, fall_horizon,
+        col_pen = 35.0, fall_pen = 60.0, col_tol = 0.030, fall_tol = 0.020, min_move_a0 = -0.55, stall_pen = 0.0,
+    )
+    awr_kw = dict(num_candidates = num_candidates, candidate_noise_std = 0.30, candidate_uniform_frac = 0.35, candidate_temp = 35.0)
+    stall_loss_fn = lambda actions, states, event: (F.relu(-0.55 - actions[:, 0]).pow(2) * (event[:, 4] > 0.22).float()).mean()
+    extractor = PolicyExtractor(teacher, specs = [
+        ExtractionSpec(critic = safe_composed, negate = False, weight = 1., name = 'reach_safe_awr', extract_kwargs = awr_kw),
+        ExtractionSpec(critic = safe_composed, negate = False, weight = 1., lr = lr_actor * 0.05, name = 'reach_safe_direct'),
+        ExtractionSpec(critic = tuple(e.ema_model for e in ema_fall), negate = True, weight = 1., lr = lr_actor * 0.08, name = 'avoid_fall_direct'),
+        ExtractionSpec(loss_fn = stall_loss_fn, weight = 0., lr = lr_actor, name = 'avoid_stall'),
     ], base_lr = lr_actor, max_grad_norm = 1.)
 
-    buffer = ReplayBuffer(None, max_episodes = replay_capacity, max_timesteps = horizon + 1,
-                          fields = dict(obs = ('float', DIM_CRITIC_OBS), pose = ('float', DIM_POSE), stereo = ('uint8', VISION_SHAPE), action = ('float', DIM_CMD), cmd_goal = ('float', 2), hit_obs = 'bool'),
-                          meta_fields = dict(fell = 'bool', collided = 'bool'), circular = True)
+    buffer_2a = ReplayBuffer(
+        None, max_episodes = replay_capacity, max_timesteps = horizon + 1,
+        fields = dict(obs = ('float', DIM_CRITIC_OBS), pose = ('float', DIM_POSE), action = ('float', DIM_CMD), cmd_goal = ('float', 2), real_hit = 'bool', halo_hit = 'bool'),
+        meta_fields = dict(fell = 'bool', collided = 'bool'), circular = True,
+    )
+    halo_thresh, bad_absorb_win, k_boot = 0.036 / (LIDAR_MAX_RANGE - ROBOT_RADIUS), 3, 4
 
-    def sample_minibatch(need_stereo: bool = True):
-        batch = next(iter(buffer.dataloader(batch_size = min(batch_episodes, buffer.num_episodes), to_named_tuple = ('obs', 'pose', 'stereo', 'action', 'cmd_goal', 'hit_obs', 'fell', 'collided', '_lens'), shuffle = True)))
-        obs_b, pose_b, act_b, cmd_g_b, hit_b, fell_b, col_b, lens = tree_map_tensor_to_device((batch.obs, batch.pose, batch.action[:, :-1], batch.cmd_goal[:, :-1], batch.hit_obs[:, :-1], batch.fell, batch.collided, (batch.lens - 1).long().clamp(min = 1)), device)
+    def sample_2a(use_bootstrap: bool = False):
+        batch = next(iter(buffer_2a.dataloader(batch_size = min(batch_episodes, buffer_2a.num_episodes), to_named_tuple = ('obs', 'pose', 'action', 'cmd_goal', 'real_hit', 'halo_hit', 'fell', 'collided', '_lens'), shuffle = True)))
+        obs_b, pose_b, act_b, cmd_g_b, rhit_b, hhit_b, fell_b, col_b, lens = tree_map_tensor_to_device(
+            (batch.obs, batch.pose, batch.action[:, :-1], batch.cmd_goal[:, :-1], batch.real_hit[:, :-1], batch.halo_hit[:, :-1], batch.fell, batch.collided, (batch.lens - 1).long().clamp(min = 1)), device
+        )
         B, T, Q = act_b.shape[0], act_b.shape[1], queries_per_ep
         pos, b_idx = pose_b[..., :2], torch.arange(B, device = device)[:, None].expand(B, Q)
         t_idx = (torch.rand((B, Q), device = device) * lens[:, None].float()).floor().long().clamp(max = lens[:, None] - 1)
+        steps_g = torch.arange(T, device = device)[None, None, :]
 
-        bad_ep = col_b | fell_b
-        safe_max = torch.where(bad_ep, (lens - 1).clamp(min = 1), lens)[:, None]
-        rem = (safe_max - t_idx).clamp(min = 1)
-        fut_g = pos[b_idx, (t_idx + (torch.rand((B, Q), device = device) * rem.float()).floor().long() + 1).clamp(max = safe_max)]
+        bad_step = (steps_g[0] < lens[:, None]) & (rhit_b | (fell_b[:, None] & (steps_g[0] == (lens[:, None] - 1))))
+        bad_after = bad_step[:, None, :] & (steps_g >= t_idx[:, :, None])
+        has_bad = bad_after.any(-1)
+        first_bad = torch.where(has_bad, bad_after.long().argmax(-1), lens[:, None])
+        clean_len = (first_bad - t_idx).clamp(min = 0)
+        doomed = has_bad & (clean_len <= bad_absorb_win)
+
+        clean_end_fut = first_bad.clamp(min = t_idx + 1).clamp(max = lens[:, None])
+        rem_full = (clean_end_fut - t_idx).clamp(min = 1)
+        fut_g = pos[b_idx, (t_idx + (torch.rand((B, Q), device = device) * rem_full.float()).floor().long() + 1).clamp(max = lens[:, None])]
         stay_g, re_i = pos[b_idx, t_idx], torch.randint(0, B, (B, Q), device = device)
         rnd_g = pos[re_i, (torch.rand((B, Q), device = device) * (lens[re_i] + 1).float()).floor().long().clamp(max = lens[re_i])]
+
         coin = torch.rand((B, Q), device = device)
-        is_stay = (coin >= 0.75) & (coin < 0.81)
-        g = torch.where((coin < 0.55)[..., None], fut_g, torch.where((coin < 0.75)[..., None], cmd_g_b[b_idx, t_idx], torch.where(is_stay[..., None], stay_g, rnd_g)))
+        is_stay = (coin >= 0.92)
+        g = torch.where((coin < 0.48)[..., None], fut_g, torch.where((coin < 0.78)[..., None], cmd_g_b[b_idx, t_idx], torch.where((coin < 0.92)[..., None], rnd_g, stay_g)))
 
-        steps_g = torch.arange(T, device = device)[None, None, :]
-        inside = ((g[:, :, None] - pos[:, None, 1:]).norm(dim = -1) <= GOAL_RADIUS) & (steps_g < safe_max[:, :, None])
+        inside = ((g[:, :, None] - pos[:, None, 1:]).norm(dim = -1) <= GOAL_RADIUS) & (steps_g < first_bad[:, :, None])
         counts = F.pad(inside.int().cumsum(-1), (1, 0))
-        dwell = ((steps_g + dwell_steps) <= safe_max[:, :, None]) & ((counts.gather(-1, (steps_g + dwell_steps).clamp(max = T).expand_as(inside)) - counts[..., :-1]) == dwell_steps)
+        dwell = ((steps_g + dwell_steps) <= first_bad[:, :, None]) & ((counts.gather(-1, (steps_g + dwell_steps).clamp(max = T).expand_as(inside)) - counts[..., :-1]) == dwell_steps)
         cand = dwell & (steps_g >= t_idx[:, :, None])
-        reach_idx = torch.where(cand.any(-1), cand.long().argmax(-1) - t_idx, -1)
-        cutoff = torch.where(bad_ep[:, None] & (reach_idx < 0), (horizon - t_idx).clamp(min = 1), (safe_max - dwell_steps + 1 - t_idx).clamp(min = 1))
-        already = ((g - stay_g).norm(dim = -1) <= GOAL_RADIUS) & (~is_stay)
+        hit_any = cand.any(-1) & (clean_len > 0)
+        reach_idx = torch.where(hit_any, cand.long().argmax(-1) - t_idx, -1)
+
+        mc_cutoff = (first_bad - dwell_steps + 1 - t_idx).clamp(min = 1)
+        cutoff = torch.where(doomed & (~hit_any), torch.full_like(reach_idx, horizon), mc_cutoff)
+
+        if use_bootstrap:
+            safe_boot_max = torch.where(has_bad, (clean_len - bad_absorb_win).clamp(min = 0), clean_len)
+            k_short = torch.minimum(safe_boot_max, torch.randint(1, k_boot + 1, (B, Q), device = device))
+            boot_steps = torch.where(doomed | hit_any | (safe_boot_max <= 0), torch.zeros_like(clean_len), k_short)
+        else:
+            boot_steps = torch.zeros_like(clean_len)
+
+        already = ((g - stay_g).norm(dim = -1) <= GOAL_RADIUS) & (~is_stay) & (clean_len > 0)
         reach_idx = torch.where(already, -1, reach_idx)
+        boot_steps = torch.where(already, torch.zeros_like(boot_steps), boot_steps)
 
-        ch = (hit_b & (steps_g[0] < lens[:, None]))[:, None] & (steps_g >= t_idx[:, :, None]) & (steps_g < t_idx[:, :, None] + col_horizon)
-        reach_col = torch.where(ch.any(-1), ch.long().argmax(-1) - t_idx, -1)
-        steps_left = (lens[:, None] - t_idx).clamp(min = 1)
-        reach_f = torch.where(fell_b[:, None] & ((steps_left - 1) < fall_horizon), steps_left - 1, -1)
+        boot_t = (t_idx + boot_steps).clamp(max = lens[:, None])
+        obs_cur = augment_critic_obs(obs_b[b_idx, t_idx].reshape(-1, DIM_CRITIC_OBS))
+        boot_obs = augment_critic_obs(obs_b[b_idx, boot_t].reshape(-1, DIM_CRITIC_OBS))
+        g_flat = g.reshape(-1, 2)
+        ev_cur = world_goal_to_event(pose_b[b_idx, t_idx].reshape(-1, DIM_POSE), g_flat)
+        ev_boot = world_goal_to_event(pose_b[b_idx, boot_t].reshape(-1, DIM_POSE), g_flat)
 
-        ev_w = torch.stack((g[..., 0] / POS_SCALE_X, g[..., 1] / POS_SCALE_Y), -1)
-        st_cpu = batch.stereo[b_idx.cpu(), t_idx.cpu()].reshape(-1, *VISION_SHAPE) if need_stereo else None
-        return (obs_b[b_idx, t_idx].reshape(-1, DIM_CRITIC_OBS), st_cpu, act_b[b_idx, t_idx].reshape(-1, DIM_CMD), ev_w.reshape(-1, 2),
-                reach_idx.reshape(-1), cutoff.reshape(-1), already.reshape(-1), reach_col.reshape(-1), steps_left.clamp(max = col_horizon).reshape(-1), reach_f.reshape(-1), steps_left.clamp(max = fall_horizon).reshape(-1))
+        # Tail-enriched hazard sampling so collision & fall critics stay sharp even at >90% survival
+        tail_lo_c = (lens[:, None] - col_horizon - 2).clamp(min = 0)
+        t_tail_c = tail_lo_c + (torch.rand((B, Q), device = device) * (lens[:, None] - tail_lo_c).float()).floor().long()
+        t_col = torch.where((torch.rand((B, Q), device = device) < 0.30) & col_b[:, None], t_tail_c, t_idx).clamp(max = lens[:, None] - 1)
+        ch = (hhit_b & (steps_g[0] < lens[:, None]))[:, None] & (steps_g >= t_col[:, :, None]) & (steps_g < t_col[:, :, None] + col_horizon)
+        reach_col = torch.where(ch.any(-1), ch.long().argmax(-1) - t_col, -1)
+        cut_col = (lens[:, None] - t_col).clamp(min = 1, max = col_horizon)
 
-    # Persistent auto-resetting MuJoCo workers
-    obs, pose, stereo, ep_goals = vec_env.reset_all()
-    ep_o, ep_p, ep_s = [[obs[i].copy()] for i in range(num_envs)], [[pose[i].copy()] for i in range(num_envs)], [[stereo[i].copy()] for i in range(num_envs)]
-    ep_a, ep_g, ep_h = [[] for _ in range(num_envs)], [[] for _ in range(num_envs)], [[] for _ in range(num_envs)]
+        tail_lo_f = (lens[:, None] - fall_horizon - 2).clamp(min = 0)
+        t_tail_f = tail_lo_f + (torch.rand((B, Q), device = device) * (lens[:, None] - tail_lo_f).float()).floor().long()
+        t_fall = torch.where((torch.rand((B, Q), device = device) < 0.35) & fell_b[:, None], t_tail_f, t_idx).clamp(max = lens[:, None] - 1)
+        steps_left_f = (lens[:, None] - t_fall).clamp(min = 1)
+        reach_f = torch.where(fell_b[:, None] & ((steps_left_f - 1) < fall_horizon), steps_left_f - 1, -1)
+        cut_fall = steps_left_f.clamp(max = fall_horizon)
+
+        return (obs_cur, act_b[b_idx, t_idx].reshape(-1, DIM_CMD), ev_cur, reach_idx.reshape(-1), cutoff.reshape(-1), already.reshape(-1),
+                boot_obs, ev_boot, boot_steps.reshape(-1),
+                augment_critic_obs(obs_b[b_idx, t_col].reshape(-1, DIM_CRITIC_OBS)), act_b[b_idx, t_col].reshape(-1, DIM_CMD), reach_col.reshape(-1), cut_col.reshape(-1),
+                augment_critic_obs(obs_b[b_idx, t_fall].reshape(-1, DIM_CRITIC_OBS)), act_b[b_idx, t_fall].reshape(-1, DIM_CMD), reach_f.reshape(-1), cut_fall.reshape(-1))
+
+    obs, pose, _, ep_goals = vec_env.reset_all()
+    ep_o, ep_p = [[obs[i].copy()] for i in range(num_envs)], [[pose[i].copy()] for i in range(num_envs)]
+    ep_a, ep_g, ep_rh, ep_hh = [[] for _ in range(num_envs)], [[] for _ in range(num_envs)], [[] for _ in range(num_envs)], [[] for _ in range(num_envs)]
     stay_cnt, since_goal = np.zeros(num_envs, np.int64), np.zeros(num_envs, np.int64)
     seg_left, seg_act, ou_noise = np.zeros(num_envs, np.int64), np.zeros((num_envs, DIM_CMD), np.float32), np.zeros((num_envs, DIM_CMD), np.float32)
-    halo_thresh = 0.045 / (LIDAR_MAX_RANGE - ROBOT_RADIUS)
 
-    best_score, best_sd, last_ev, t0 = -1e9, None, None, time.perf_counter()
+    best_2a_score, best_2a = -1e9, None
     try:
-        with progress_bar(range(1, iterations + 1), desc = '[P2] Stereo VisionSimba training', unit = 'it') as pbar:
+        with progress_bar(range(1, iterations + 1), desc = '[P2A] Deep Survival-RL teacher', unit = 'it') as pbar:
             for it in pbar:
-                strict = (it >= strict_col_start)
-                frac_ex = min(1., max(0., (it - warmup) / max(1, iterations - warmup)))
-                noise_std = (0.14 if strict else 0.30) + (0.04 - (0.14 if strict else 0.30)) * frac_ex
-                eps_rand = 0.02 if strict else (0.16 + (0.04 - 0.16) * frac_ex)
+                strict, use_boot = (it >= strict_col_start), (it >= boot_start_it)
+                frac = min(1., max(0., (it - warmup) / max(1, iterations - warmup)))
+                noise_std = (0.10 if strict else 0.22) + (0.025 - (0.10 if strict else 0.22)) * frac
+                eps_rand = 0.03 if strict else (0.14 + (0.03 - 0.14) * frac)
+                pref_adj = 0.55 if it <= strict_col_start else 0.28
 
-                actor.eval()
+                ramp = min(1., max(0., (it - strict_col_start) / 14.))
+                safe_composed.col_pen = 35.0 + 20.0 * ramp
+                safe_composed.col_tol = 0.030 - 0.012 * ramp
+                safe_composed.fall_pen = 60.0 + 55.0 * ramp
+                safe_composed.fall_tol = 0.020 - 0.012 * ramp
+                safe_composed.stall_pen = 18.0 * ramp
+
+                teacher.eval()
                 for _ in range(horizon):
                     if (exp := seg_left <= 0).any():
                         n_e = int(exp.sum())
                         seg_left[exp] = rng.integers(5, 11, size = n_e)
-                        seg_act[exp] = np.where((rng.random(n_e) < 0.10)[:, None], [-1., 0.], np.stack((rng.uniform(0.10, 1., n_e), rng.uniform(-1., 1., n_e)), -1))
+                        full_box = np.stack((rng.uniform(-1., 1., n_e), rng.uniform(-1., 1., n_e)), -1)
+                        safe_box = np.stack((rng.uniform(-0.2, 0.9, n_e), rng.uniform(-0.85, 0.85, n_e)), -1)
+                        u = rng.random(n_e)
+                        seg_act[exp] = np.where((u < 0.08)[:, None], [-1., 0.], np.where((u < (0.35 if it <= warmup else 0.50))[:, None], full_box, safe_box))
                     seg_left -= 1
 
                     if it <= warmup:
                         acts = seg_act.copy()
                     else:
                         with torch.no_grad():
-                            ev_w = cast_tensor(np.stack((ep_goals[:, 0] / POS_SCALE_X, ep_goals[:, 1] / POS_SCALE_Y), -1), device = device)
-                            acts = actor.act_from_vision(cast_tensor(obs[:, :actor.dim_state_in], device = device), stereo_to_float(cast_tensor(stereo, dtype = torch.uint8, device = device)), ev_w).cpu().numpy()
+                            ev = world_goal_to_event(cast_tensor(pose, device = device), cast_tensor(ep_goals, device = device))
+                            acts = teacher(augment_critic_obs(cast_tensor(obs, device = device)), ev).cpu().numpy()
                         ou_noise = 0.7 * ou_noise + rng.normal(0., noise_std, acts.shape).astype(np.float32)
                         acts = np.clip(acts + ou_noise, -1., 1.)
                         if (rm := rng.random(num_envs) < eps_rand).any():
                             acts[rm] = seg_act[rm]
 
-                    next_o, next_p, next_s, fells, truncs, hits = vec_env.step(acts, fail_on_collision = strict)
+                    next_o, next_p, _, fells, truncs, hits = vec_env.step(acts, fail_on_collision = strict)
                     for i in range(num_envs):
-                        near_h = bool(hits[i]) or (float(next_o[i, DIM_POSE + DIM_PROPRIO_NAV:].min()) < halo_thresh)
+                        rh = bool(hits[i])
+                        hh = rh or (float(next_o[i, DIM_POSE + DIM_PROPRIO_NAV:].min()) < halo_thresh)
                         ep_a[i].append(acts[i].copy())
                         ep_g[i].append(ep_goals[i].copy())
                         ep_o[i].append(next_o[i].copy())
                         ep_p[i].append(next_p[i].copy())
-                        ep_s[i].append(next_s[i].copy())
-                        ep_h[i].append(near_h)
-                        obs[i], pose[i], stereo[i] = next_o[i], next_p[i], next_s[i]
+                        ep_rh[i].append(rh)
+                        ep_hh[i].append(hh)
+                        obs[i], pose[i] = next_o[i], next_p[i]
                         since_goal[i] += 1
 
-                        term_col = bool(strict and hits[i])
+                        term_col = bool(strict and rh)
                         if fells[i] or term_col or truncs[i] or len(ep_a[i]) >= horizon:
                             if len(ep_a[i]) >= 2:
-                                buffer.store_episode(obs = np.asarray(ep_o[i], np.float32), pose = np.asarray(ep_p[i], np.float32), stereo = np.asarray(ep_s[i], np.uint8),
-                                                     action = np.vstack((ep_a[i], np.zeros((1, DIM_CMD), np.float32))), cmd_goal = np.vstack((ep_g[i], ep_g[i][-1:])),
-                                                     hit_obs = np.asarray(ep_h[i] + [False], bool), fell = bool(fells[i]), collided = term_col)
-                            obs[i], pose[i], stereo[i], ep_goals[i] = vec_env.reset_one(i)
-                            ep_o[i], ep_p[i], ep_s[i], ep_a[i], ep_g[i], ep_h[i] = [obs[i].copy()], [pose[i].copy()], [stereo[i].copy()], [], [], []
+                                buffer_2a.store_episode(obs = np.asarray(ep_o[i], np.float32), pose = np.asarray(ep_p[i], np.float32),
+                                                        action = np.vstack((ep_a[i], np.zeros((1, DIM_CMD), np.float32))), cmd_goal = np.vstack((ep_g[i], ep_g[i][-1:])),
+                                                        real_hit = np.asarray(ep_rh[i] + [False], bool), halo_hit = np.asarray(ep_hh[i] + [False], bool),
+                                                        fell = bool(fells[i]), collided = term_col)
+                            obs[i], pose[i], _, ep_goals[i] = vec_env.reset_one(i)
+                            ep_o[i], ep_p[i], ep_a[i], ep_g[i], ep_rh[i], ep_hh[i] = [obs[i].copy()], [pose[i].copy()], [], [], [], []
                             stay_cnt[i] = since_goal[i] = seg_left[i] = 0
                             ou_noise[i] = 0.
                         elif float(np.linalg.norm(pose[i, :2] - ep_goals[i])) <= GOAL_RADIUS:
                             stay_cnt[i] += 1
                             if stay_cnt[i] >= dwell_steps + 1:
-                                ep_goals[i], stay_cnt[i], since_goal[i] = vec_env.next_goal(i), 0, 0
+                                ep_goals[i], stay_cnt[i], since_goal[i] = vec_env.next_goal(i, prefer_adj = pref_adj), 0, 0
                         else:
                             stay_cnt[i] = 0
-                            if since_goal[i] >= 55:
-                                ep_goals[i], since_goal[i] = vec_env.next_goal(i), 0
+                            if since_goal[i] >= 75:
+                                ep_goals[i], since_goal[i] = vec_env.next_goal(i, prefer_adj = pref_adj), 0
 
-                if it < warmup or buffer.num_episodes < 20:
-                    pbar.set_postfix(stage = f'warmup {min(it, warmup)}/{warmup}', eps = buffer.num_episodes)
+                if it < warmup or buffer_2a.num_episodes < 24:
+                    pbar.set_postfix(stage = f'warmup {min(it, warmup)}/{warmup}', eps = buffer_2a.num_episodes)
                     continue
 
                 if it == warmup:
                     for m in (critics, col_critics, fall_critics):
                         m.train()
-                    for _ in range(80):
-                        o_b, _, a_b, ev_b, r_b, cut_b, al_b, rc_b, cc_b, rf_b, cf_b = sample_minibatch(False)
+                    for _ in range(120):
+                        o_b, a_b, ev_b, r_b, cut_b, al_b, _, _, _, oc_b, ac_b, rc_b, cc_b, of_b, af_b, rf_b, cf_b = sample_2a(False)
                         loss = (sum(c(o_b, a_b, ev_b, reach_event_index = r_b, horizon_cutoff = cut_b, already_reached = al_b) for c in critics)
-                                + sum(c(o_b, a_b, reach_event_index = rc_b, horizon_cutoff = cc_b) for c in col_critics)
-                                + sum(c(o_b, a_b, reach_event_index = rf_b, horizon_cutoff = cf_b) for c in fall_critics))
+                                + sum(c(oc_b, ac_b, reach_event_index = rc_b, horizon_cutoff = cc_b) for c in col_critics)
+                                + sum(c(of_b, af_b, reach_event_index = rf_b, horizon_cutoff = cf_b) for c in fall_critics))
                         step_opt(c_opt, loss, c_params)
                     for grp in (ema_c, ema_col, ema_fall):
                         for e in grp:
                             e.copy_params_from_model_to_ema()
-                    ema_actor.copy_params_from_model_to_ema()
+                    ema_teacher.copy_params_from_model_to_ema()
                     continue
 
-                cur_lr = cos_anneal((it - warmup) / max(1, iterations - warmup), lr_actor, lr_actor * 0.2)
+                cur_lr = cos_anneal(frac, lr_actor, lr_actor * 0.06)
                 extractor.base_lr = cur_lr
-                extractor.specs = (extractor.specs[0], extractor.specs[1]._replace(lr = cur_lr * col_avoid_lr_scale), extractor.specs[2]._replace(lr = cur_lr * fall_avoid_lr_scale))
-
-                for m in (critics, col_critics, fall_critics, actor):
+                extractor.specs = (
+                    extractor.specs[0],
+                    extractor.specs[1]._replace(lr = cur_lr * 0.05),
+                    extractor.specs[2]._replace(lr = cur_lr * 0.08),
+                    extractor.specs[3]._replace(weight = 2.5 * ramp, lr = cur_lr),
+                )
+                for m in (critics, col_critics, fall_critics, teacher):
                     m.train()
-                c_losses, col_losses = [], []
-                for _ in range(grad_steps):
-                    o_b, st_cpu, a_b, ev_b, r_b, cut_b, al_b, rc_b, cc_b, rf_b, cf_b = sample_minibatch(True)
-                    c_loss = sum(c(o_b, a_b, ev_b, reach_event_index = r_b, horizon_cutoff = cut_b, already_reached = al_b) for c in critics)
-                    col_loss = sum(c(o_b, a_b, reach_event_index = rc_b, horizon_cutoff = cc_b) for c in col_critics)
-                    f_loss = sum(c(o_b, a_b, reach_event_index = rf_b, horizon_cutoff = cf_b) for c in fall_critics)
+                c_losses = []
+                for gs in range(grad_steps):
+                    o_b, a_b, ev_b, r_b, cut_b, al_b, bo_b, bev_b, bsteps_b, oc_b, ac_b, rc_b, cc_b, of_b, af_b, rf_b, cf_b = sample_2a(use_boot)
+                    if use_boot:
+                        with torch.no_grad():
+                            ba_b = ema_teacher.ema_model(bo_b, bev_b)
+                        c_loss = sum(c(o_b, a_b, ev_b, reach_event_index = r_b, horizon_cutoff = cut_b, already_reached = al_b, bootstrap_state = bo_b, bootstrap_action = ba_b, bootstrap_steps = bsteps_b, bootstrap_critic = e.ema_model, bootstrap_event = bev_b) for c, e in zip(critics, ema_c))
+                    else:
+                        c_loss = sum(c(o_b, a_b, ev_b, reach_event_index = r_b, horizon_cutoff = cut_b, already_reached = al_b) for c in critics)
+                    col_loss = sum(c(oc_b, ac_b, reach_event_index = rc_b, horizon_cutoff = cc_b) for c in col_critics)
+                    f_loss = sum(c(of_b, af_b, reach_event_index = rf_b, horizon_cutoff = cf_b) for c in fall_critics)
                     step_opt(c_opt, c_loss + col_loss + f_loss, c_params)
                     for grp in (ema_c, ema_col, ema_fall):
                         for e in grp:
                             e.update()
-                    val_m = ~al_b
-                    if int(val_m.sum()) >= 4:
-                        actor_adapter._stereo = stereo_to_float(st_cpu[val_m.cpu()].to(device), augment = True)
+                    if gs % 2 == 1 and int((val_m := ~al_b).sum()) >= 4:
                         with frozen(ema_c), frozen(ema_col), frozen(ema_fall):
                             extractor.step(o_b[val_m], event = ev_b[val_m])
-                        ema_actor.update()
+                        ema_teacher.update()
                     c_losses.append(0.5 * c_loss.item())
-                    col_losses.append(0.5 * col_loss.item())
-
                 c_sched.step()
-                mean_len = float(buffer.episode_lens[:buffer.num_episodes].mean()) - 1.
-                postfix = dict(len = f'{mean_len:.0f}', loss = f'{np.mean(c_losses):.2f}', closs = f'{np.mean(col_losses):.2f}')
-                if exists(last_ev):
-                    postfix.update(xrm = f'{last_ev["cross_reach"]:.0f}%', col = f'{last_ev["cross_col"]:.0f}%')
+                pbar.set_postfix(len = f'{float(buffer_2a.episode_lens[:buffer_2a.num_episodes].mean()) - 1.:.0f}', loss = f'{np.mean(c_losses):.2f}')
 
                 if divisible_by(it, eval_every) or it == iterations:
-                    ev = eval_apartment_policy(eval_env, ema_actor.ema_model, device, layout_seed = eval_seed, num_cross_room = 12, video_dir = out_dir if render_video else None, render_tour_video = False, video_tag = f'it{it}', show_progress = True, progress_desc = f'[P2] Eval (it {it})', progress_leave = False)
-                    last_ev = ev
-                    score = 2.5 * ev['cross_reach'] + 1.0 * ev['tour_reach'] + 0.5 * ev['tour_progress'] - 1.0 * ev['cross_col'] - 1.0 * ev['cross_falls']
-                    if score >= best_score:
-                        best_score, best_sd = score, copy.deepcopy(ema_actor.ema_model.state_dict())
-                        _save_ckpt(out_dir / 'microduck_apartment.pt', best_sd, walker_ckpt, eval_seed, clutter_range)
-                    postfix.update(xrm = f'{ev["cross_reach"]:.0f}%', col = f'{ev["cross_col"]:.0f}%')
-                    tqdm.write(f'  [P2] it {it:3d}/{iterations} | len={mean_len:4.1f} | ZERO-COL CrossRoom(12): reach={ev["cross_reach"]:5.1f}% ({ev["cross_steps"]:4.1f}st) col_fail={ev["cross_col"]:4.1f}% falls={ev["cross_falls"]:4.1f}% | Tour: {ev["tour_progress"]:5.1f}% | {time.perf_counter() - t0:5.1f}s')
-                pbar.set_postfix(**postfix)
+                    ev = eval_apartment_policy(eval_env_2a, ema_teacher.ema_model, device, layout_seed = eval_seed, num_cross_room = 18, video_dir = None)
+                    score = 2.5 * ev['cross_reach'] + 0.5 * ev['tour_progress'] - 0.5 * ev['cross_col'] - 0.5 * ev['cross_falls']
+                    tqdm.write(f'  [P2A] it {it:3d}/{iterations} | ZERO-COL(18): reach={ev["cross_reach"]:5.1f}% col={ev["cross_col"]:4.1f}% fall={ev["cross_falls"]:4.1f}% | Tour={ev["tour_progress"]:5.1f}% | {time.perf_counter()-t0:.0f}s')
+                    if score >= best_2a_score:
+                        best_2a_score = score
+                        best_2a = (copy.deepcopy(ema_teacher.ema_model.state_dict()), [copy.deepcopy(e.ema_model.state_dict()) for e in ema_c], [copy.deepcopy(e.ema_model.state_dict()) for e in ema_col], [copy.deepcopy(e.ema_model.state_dict()) for e in ema_fall])
+                    if ev['cross_reach'] >= 88.5 and ev['tour_reach'] >= 99. and it >= 45:
+                        tqdm.write(f'  [P2A] Early stop at {ev["cross_reach"]:.1f}% + 100% Tour!')
+                        break
     finally:
         vec_env.close()
+        eval_env_2a.close()
+
+    if exists(best_2a):
+        teacher.load_state_dict(best_2a[0])
+        for grp, sds in ((ema_c, best_2a[1]), (ema_col, best_2a[2]), (ema_fall, best_2a[3])):
+            for e, sd in zip(grp, sds):
+                e.ema_model.load_state_dict(sd)
+    else:
+        teacher.load_state_dict(ema_teacher.ema_model.state_dict())
+
+    teacher.eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+    for grp in (ema_c, ema_col, ema_fall):
+        for e in grp:
+            e.ema_model.eval()
+            for p in e.ema_model.parameters():
+                p.requires_grad_(False)
+
+    # stage 2b - pure stereo VisionSimba (4x24x24, 12-layer ResidualNormedMLP) via dagger + aux geometry + survival-rl
+
+    print(f'\n[Phase 2B — Pure Stereo VisionSimba {VISION_VIEWS * VISION_HIST}x{VISION_H}x{VISION_W} + 12L ResidualNormedMLP] ({stage2b_iters} iters, ZERO LiDAR at deployment, device={device})', flush = True)
+    vec_env_s = SubprocApartmentVecEnv(walker_ckpt, num_envs, horizon, clutter_range, fixed_layout_seed, randomize_clutter, seed + 3000, render_stereo = True)
+    eval_env = MicroDuckApartmentEnv(LearnedCommandWalker(walker_ckpt), horizon = 360, clutter_range = clutter_range, fixed_layout_seed = fixed_layout_seed, randomize_clutter = randomize_clutter, render_stereo = True, seed = seed + 9000)
+
+    actor = StereoVisionApartmentActor(vision_hist = VISION_HIST, dim_vis = 48, depth_vis = 3, dim_vis_out = 64, dim_state_emb = 128, dim_hidden = 256, depth_head = 12).to(device)
+    ema_actor = EMA(actor, beta = 0.99, include_online_model = False, update_after_step = 0, update_every = 1).to(device)
+    # Training-only auxiliary head predicting 72D [lidar, prox] from vision features ONLY (discarded at deployment)
+    aux_lidar_head = nn.Sequential(nn.Linear(actor.vision.dim_out, 192), nn.SiLU(), nn.Linear(192, 2 * N_RAYS)).to(device)
+    fwd_w = np.where(np.abs(np.arctan2(np.sin(RAY_ANGLES), np.cos(RAY_ANGLES))) <= math.radians(65.), 2.5, 0.75).astype(np.float32)
+    ray_w = torch.from_numpy(np.concatenate((fwd_w, 2.0 * fwd_w))).to(device)
+    ray_w = ray_w / ray_w.mean()
+
+    lr_stereo = 3.5e-4
+    all_params = list(actor.parameters()) + list(aux_lidar_head.parameters())
+    s_opt = AdamW(all_params, lr = lr_stereo, weight_decay = 1e-4)
+    s_sched = CosineAnnealingLR(s_opt, T_max = max(1, stage2b_iters), eta_min = lr_stereo * 0.05)
+
+    safe_composed.col_pen, safe_composed.col_tol = 55.0, 0.018
+    safe_composed.fall_pen, safe_composed.fall_tol = 115.0, 0.008
+    safe_composed.stall_pen = 18.0
+    adapter = _StereoBatchActorAdapter(actor)
+    s_extractor = PolicyExtractor(adapter, specs = [ExtractionSpec(critic = safe_composed, negate = False, weight = 1., name = 'stereo_survival_direct')], base_lr = lr_stereo * 0.08, max_grad_norm = 1.)
+
+    buffer_2b = ReplayBuffer(
+        None, max_episodes = 1400, max_timesteps = horizon + 1,
+        fields = dict(obs = ('float', DIM_CRITIC_OBS), pose = ('float', DIM_POSE), stereo = ('uint8', VISION_SHAPE), cmd_goal = ('float', 2)),
+        circular = True,
+    )
+
+    obs, pose, stereo, ep_goals = vec_env_s.reset_all()
+    prev_stereo = stereo.copy()
+    ep_o, ep_p, ep_s = [[obs[i].copy()] for i in range(num_envs)], [[pose[i].copy()] for i in range(num_envs)], [[stereo[i].copy()] for i in range(num_envs)]
+    ep_g = [[] for _ in range(num_envs)]
+    stay_cnt, since_goal, use_t_ep = np.zeros(num_envs, np.int64), np.zeros(num_envs, np.int64), np.ones(num_envs, bool)
+
+    best_score, best_sd = -1e9, None
+    try:
+        with progress_bar(range(1, stage2b_iters + 1), desc = '[P2B] Stereo VisionSimba', unit = 'it') as pbar:
+            for it in pbar:
+                beta = 1.0 if it <= 3 else (0.70 * (1.0 - (it - 3) / 21.0) if it <= 24 else 0.0)
+                noise_std = 0.05 if beta > 0. else 0.025
+                actor.eval()
+                for _ in range(horizon):
+                    with torch.no_grad():
+                        ev = world_goal_to_event(cast_tensor(pose, device = device), cast_tensor(ep_goals, device = device))
+                        t_acts = teacher(augment_critic_obs(cast_tensor(obs, device = device)), ev).cpu().numpy()
+                        if beta < 1.0:
+                            st4_f = stereo_to_float(torch.from_numpy(np.concatenate((stereo, prev_stereo), axis = 1)).to(device), augment = False)
+                            s_acts = actor.act_from_vision(cast_tensor(obs[:, :actor.dim_state_in], device = device), st4_f, ev).cpu().numpy()
+                            acts = np.where(use_t_ep[:, None], t_acts, s_acts)
+                        else:
+                            acts = t_acts
+                    acts = np.clip(acts + rng.normal(0., noise_std, acts.shape).astype(np.float32), -1., 1.)
+                    next_o, next_p, next_s, fells, truncs, hits = vec_env_s.step(acts, fail_on_collision = True)
+                    for i in range(num_envs):
+                        ep_g[i].append(ep_goals[i].copy())
+                        ep_o[i].append(next_o[i].copy())
+                        ep_p[i].append(next_p[i].copy())
+                        ep_s[i].append(next_s[i].copy())
+                        prev_stereo[i] = stereo[i].copy()
+                        obs[i], pose[i], stereo[i] = next_o[i], next_p[i], next_s[i]
+                        since_goal[i] += 1
+                        if fells[i] or hits[i] or truncs[i] or len(ep_g[i]) >= horizon:
+                            if len(ep_g[i]) >= 2:
+                                buffer_2b.store_episode(obs = np.asarray(ep_o[i], np.float32), pose = np.asarray(ep_p[i], np.float32), stereo = np.asarray(ep_s[i], np.uint8), cmd_goal = np.vstack((ep_g[i], ep_g[i][-1:])))
+                            obs[i], pose[i], stereo[i], ep_goals[i] = vec_env_s.reset_one(i)
+                            prev_stereo[i] = stereo[i].copy()
+                            ep_o[i], ep_p[i], ep_s[i], ep_g[i] = [obs[i].copy()], [pose[i].copy()], [stereo[i].copy()], []
+                            stay_cnt[i] = since_goal[i] = 0
+                            use_t_ep[i] = (rng.random() < beta)
+                        elif float(np.linalg.norm(pose[i, :2] - ep_goals[i])) <= GOAL_RADIUS:
+                            stay_cnt[i] += 1
+                            if stay_cnt[i] >= dwell_steps + 1:
+                                ep_goals[i], stay_cnt[i], since_goal[i] = vec_env_s.next_goal(i, prefer_adj = 0.30), 0, 0
+                        else:
+                            stay_cnt[i] = 0
+                            if since_goal[i] >= 80:
+                                ep_goals[i], since_goal[i] = vec_env_s.next_goal(i, prefer_adj = 0.30), 0
+
+                if buffer_2b.num_episodes < 16:
+                    continue
+
+                actor.train()
+                aux_lidar_head.train()
+                s_extractor.base_lr = s_opt.param_groups[0]['lr'] * 0.08
+                rl_active, bc_ls, aux_ls = (it >= 12), [], []
+                for gs in range(48):
+                    batch = next(iter(buffer_2b.dataloader(batch_size = min(batch_episodes, buffer_2b.num_episodes), to_named_tuple = ('obs', 'pose', 'stereo', 'cmd_goal', '_lens'), shuffle = True)))
+                    obs_b, pose_b, cmd_g_b, lens = tree_map_tensor_to_device((batch.obs, batch.pose, batch.cmd_goal[:, :-1], (batch.lens - 1).long().clamp(min = 1)), device)
+                    B, Q = obs_b.shape[0], queries_per_ep
+                    b_idx = torch.arange(B, device = device)[:, None].expand(B, Q)
+                    t_idx = (torch.rand((B, Q), device = device) * lens[:, None].float()).floor().long().clamp(max = lens[:, None] - 1)
+                    t_prev = (t_idx - 1).clamp(min = 0)
+                    b_cpu, t_cpu, tp_cpu = b_idx.cpu(), t_idx.cpu(), t_prev.cpu()
+                    st4_f = stereo_to_float(torch.cat((batch.stereo[b_cpu, t_cpu].reshape(-1, *VISION_SHAPE), batch.stereo[b_cpu, tp_cpu].reshape(-1, *VISION_SHAPE)), dim = 1).to(device), augment = True)
+
+                    pos = pose_b[..., :2]
+                    rem = (lens[:, None] - t_idx).clamp(min = 1)
+                    fut_g = pos[b_idx, (t_idx + (torch.rand((B, Q), device = device) * rem.float()).floor().long() + 1).clamp(max = lens[:, None])]
+                    coin = torch.rand((B, Q), device = device)
+                    g = torch.where((coin < 0.55)[..., None], cmd_g_b[b_idx, t_idx], torch.where((coin < 0.90)[..., None], fut_g, pos[b_idx, t_idx]))
+
+                    obs_flat = obs_b[b_idx, t_idx].reshape(-1, DIM_CRITIC_OBS)
+                    ev_flat = world_goal_to_event(pose_b[b_idx, t_idx].reshape(-1, DIM_POSE), g.reshape(-1, 2))
+                    obs_aug = augment_critic_obs(obs_flat)
+                    lidar_gt, prox_gt = obs_flat[:, DIM_POSE + DIM_PROPRIO_NAV:], obs_aug[:, DIM_CRITIC_OBS:]
+                    near_w = torch.where(lidar_gt.min(dim = -1).values * (LIDAR_MAX_RANGE - ROBOT_RADIUS) < 0.14, 2.2, 1.0)
+
+                    with torch.no_grad():
+                        t_act = teacher(obs_aug, ev_flat)
+                    s_act, vis_feat = actor.act_from_vision(obs_flat[:, :actor.dim_state_in], st4_f, ev_flat, return_vis_feat = True)
+                    bc_loss = ((F.smooth_l1_loss(s_act, t_act, beta = 0.15, reduction = 'none').mean(-1) + 0.5 * (s_act - t_act).pow(2).mean(-1)) * near_w).mean()
+                    aux_loss = (F.smooth_l1_loss(aux_lidar_head(vis_feat), safe_cat((lidar_gt, prox_gt), -1), beta = 0.10, reduction = 'none') * ray_w[None, :]).mean()
+                    step_opt(s_opt, bc_loss + 0.65 * aux_loss, all_params)
+                    ema_actor.update()
+                    bc_ls.append(bc_loss.item())
+                    aux_ls.append(aux_loss.item())
+
+                    if rl_active and (gs % 3 == 2):
+                        adapter._stereo = st4_f
+                        with frozen(ema_c), frozen(ema_col), frozen(ema_fall):
+                            s_extractor.step(obs_aug, event = ev_flat)
+                        ema_actor.update()
+                s_sched.step()
+                pbar.set_postfix(beta = f'{beta:.2f}', bc = f'{np.mean(bc_ls):.3f}', aux = f'{np.mean(aux_ls):.3f}')
+
+                if divisible_by(it, 10) or it == stage2b_iters:
+                    ev = eval_apartment_policy(eval_env, ema_actor.ema_model, device, layout_seed = eval_seed, num_cross_room = 18, video_dir = None)
+                    score = 2.5 * ev['cross_reach'] + 0.5 * ev['tour_progress'] - 0.5 * ev['cross_col'] - 0.5 * ev['cross_falls']
+                    if score >= best_score:
+                        best_score, best_sd = score, copy.deepcopy(ema_actor.ema_model.state_dict())
+                        _save_ckpt(out_dir / 'microduck_apartment.pt', best_sd, walker_ckpt, eval_seed, clutter_range, vision_hist = VISION_HIST)
+                    tqdm.write(f'  [P2B] it {it:2d}/{stage2b_iters} | STEREO ZERO-COL(18): reach={ev["cross_reach"]:5.1f}% col={ev["cross_col"]:4.1f}% fall={ev["cross_falls"]:4.1f}% d={ev["cross_dist"]:.2f}m | Tour={ev["tour_progress"]:5.1f}% | {time.perf_counter()-t0:.0f}s')
+                    if ev['cross_reach'] >= 88.5 and ev['tour_reach'] >= 99. and it >= 25:
+                        break
+    finally:
+        vec_env_s.close()
 
     actor.load_state_dict(default(best_sd, ema_actor.ema_model.state_dict()))
-    _save_ckpt(out_dir / 'microduck_apartment.pt', actor.state_dict(), walker_ckpt, eval_seed, clutter_range)
+    _save_ckpt(out_dir / 'microduck_apartment.pt', actor.state_dict(), walker_ckpt, eval_seed, clutter_range, vision_hist = VISION_HIST)
     try:
         final = eval_apartment_policy(eval_env, actor, device, layout_seed = eval_seed, num_cross_room = 18, video_dir = out_dir if render_video else None, show_progress = True, progress_desc = '[P2] Final zero-collision eval')
     finally:
@@ -1228,11 +1563,10 @@ def train_phase2_apartment(
 # main
 
 def main(
-    phase1_iters: int = 240, phase2_iters: int = 120, strict_col_start: int = 45, eval_every: int = 30,
+    phase1_iters: int = 240, phase2_iters: int = 105, stage2b_iters: int = 55, strict_col_start: int = 22, eval_every: int = 15,
     phase1_ckpt: str | None = None, eval_ckpt: str | None = None, video_dir: str = 'videos/microduck_apartment',
     clutter_min: int = 10, clutter_max: int = 16, fixed_layout_seed: int | None = 10_000, randomize_clutter: bool = True,
-    num_candidates: int = 24, awr_col_weight: float = 6.0, col_avoid_lr_scale: float = 0.015, fall_avoid_lr_scale: float = 0.003,
-    render_video: bool = True, seed: int = 0, device: str | None = None,
+    num_candidates: int = 64, render_video: bool = True, seed: int = 0, device: str | None = None,
 ):
     t_all = time.perf_counter()
     phase1_ckpt, eval_ckpt, device = (v if (exists(v) and len(str(v)) > 0) else None for v in (phase1_ckpt, eval_ckpt, device))
@@ -1243,8 +1577,7 @@ def main(
         saved = torch.load(eval_ckpt, map_location = dev, weights_only = False)
         lseed = int(saved.get('layout_seed', default(fixed_layout_seed, 10_000)))
         eval_env = MicroDuckApartmentEnv(LearnedCommandWalker(Path(default(phase1_ckpt, saved['walker_ckpt']))), horizon = 360, clutter_range = (clutter_min, clutter_max), fixed_layout_seed = lseed, randomize_clutter = randomize_clutter, seed = seed + 9000)
-        actor = StereoVisionApartmentActor(num_views = int(saved.get('vision_views', VISION_VIEWS))).to(dev)
-        actor.load_state_dict(saved['actor'])
+        actor = StereoVisionApartmentActor.from_checkpoint(saved).to(dev)
         try:
             final = eval_apartment_policy(eval_env, actor, dev, layout_seed = lseed, num_cross_room = 18, video_dir = out if render_video else None, show_progress = True)
         finally:
@@ -1261,10 +1594,9 @@ def main(
         print(f'[Phase 1] Reusing learned command walker: {walker_ckpt}', flush = True)
 
     train_phase2_apartment(
-        walker_ckpt, out, device = dev, iterations = phase2_iters, strict_col_start = strict_col_start, eval_every = eval_every,
+        walker_ckpt, out, device = dev, iterations = phase2_iters, stage2b_iters = stage2b_iters, strict_col_start = strict_col_start, eval_every = eval_every,
         clutter_min = clutter_min, clutter_max = clutter_max, fixed_layout_seed = fixed_layout_seed, randomize_clutter = randomize_clutter,
-        num_candidates = num_candidates, awr_col_weight = awr_col_weight, col_avoid_lr_scale = col_avoid_lr_scale, fall_avoid_lr_scale = fall_avoid_lr_scale,
-        render_video = render_video, seed = seed,
+        num_candidates = num_candidates, render_video = render_video, seed = seed,
     )
     print(f'[Total Wall-Clock Time] {time.perf_counter() - t_all:.1f}s', flush = True)
 

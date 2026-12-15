@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { OrbitControls } from '../vendor/three/OrbitControls.js';
+import { OrbitControls } from '../../vendor/three/OrbitControls.js';
 import { isDark, onThemeChange } from './util.js';
 
 export const TEAL = 0x11917e;
@@ -7,7 +7,7 @@ export const AMBER = 0xe5941a;
 export const GREEN = 0x22c55e;
 export const CORAL = 0xd65a31;
 
-function floorTexture(dark, { px, step, major, minor }) {
+function floorTexture(dark, { px, step, major, minor, fill }) {
   const c = document.createElement('canvas');
   c.width = c.height = px;
   const x = c.getContext('2d');
@@ -18,7 +18,7 @@ function floorTexture(dark, { px, step, major, minor }) {
     x.beginPath(); x.moveTo(0, k); x.lineTo(px, k); x.stroke();
   };
 
-  x.fillStyle = dark ? '#313736' : '#eef1ef';
+  x.fillStyle = fill ? fill[+dark] : (dark ? '#313736' : '#eef1ef');
   x.fillRect(0, 0, px, px);
   for (let k = 0; k <= px; k += step) line(k, major[+dark], 2);
   if (minor) for (let k = step / 2; k < px; k += step) line(k, minor[+dark], 1);
@@ -40,7 +40,7 @@ export class View {
     r.shadowMap.type = THREE.PCFShadowMap;
     r.outputColorSpace = THREE.SRGBColorSpace;
     r.toneMapping = THREE.ACESFilmicToneMapping;
-    r.toneMappingExposure = 1.04;
+    r.toneMappingExposure = o.exposure ?? 1.04;
     stage.prepend(r.domElement);
 
     const scene = this.scene = new THREE.Scene();
@@ -61,7 +61,7 @@ export class View {
 
     // studio 3-point lighting
     scene.add(new THREE.HemisphereLight(0xffffff, o.hemi[0], o.hemi[1]));
-    const sun = this.sun = new THREE.DirectionalLight(0xfffaf2, o.sun);
+    const sun = this.sun = new THREE.DirectionalLight(o.sunColor ?? 0xfffaf2, o.sun);
     sun.castShadow = true;
     sun.shadow.mapSize.set(o.shadow.size, o.shadow.size);
     sun.shadow.bias = o.shadow.bias ?? -0.0004;
@@ -69,24 +69,28 @@ export class View {
     const e = o.shadow.extent;
     Object.assign(sun.shadow.camera, { left: -e, right: e, top: e, bottom: -e, near: 0.2, far: o.shadow.far });
 
-    const rim = new THREE.DirectionalLight(0xdcebf7, 0.45);
-    rim.position.set(2.5, 3.0, 2.2);
+    const rim = new THREE.DirectionalLight(0xdcebf7, o.rimIntensity ?? 0.45);
+    rim.position.set(...(o.rimPos ?? [2.5, 3.0, 2.2]));
     scene.add(sun, sun.target, rim);
 
-    // infinite grid floor & trail
+    // infinite grid floor & overlay group (trail lives inside overlayGroup so stereo cameras can hide overlays cleanly)
     this.floor = new THREE.Mesh(
       new THREE.PlaneGeometry(o.floor.size, o.floor.size),
       new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0.02 }),
     );
+    if (o.floor.z) this.floor.position.z = o.floor.z;
     this.floor.receiveShadow = true;
 
-    this.trail = { n: 800, count: 0, pos: new Float32Array(2400) };
+    this.overlayGroup = new THREE.Group();
+    const trailCap = o.trailLen ?? 800;
+    this.trail = { n: trailCap, count: 0, pos: new Float32Array(trailCap * 3) };
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(this.trail.pos, 3));
     geo.setDrawRange(0, 0);
-    this.trailLine = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: TEAL, transparent: true, opacity: 0.65 }));
+    this.trailLine = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: TEAL, transparent: true, opacity: o.trailOpacity ?? 0.65 }));
     this.trailLine.frustumCulled = false;
-    scene.add(this.floor, this.trailLine);
+    this.overlayGroup.add(this.trailLine);
+    scene.add(this.floor, this.overlayGroup);
 
     this.dark = null;
     this.setDark(isDark());
@@ -111,7 +115,7 @@ export class View {
     const f = this.floor.material;
     f.map?.dispose();
     f.map = floorTexture(dark, this.o.floor);
-    f.map.anisotropy = this.o.floor.anisotropy;
+    if (this.o.floor.anisotropy) f.map.anisotropy = this.o.floor.anisotropy;
     f.map.repeat.set(this.o.floor.repeat, this.o.floor.repeat);
     f.needsUpdate = true;
   }

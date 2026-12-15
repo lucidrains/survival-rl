@@ -420,6 +420,7 @@ class HazardCritic(Module):
         bootstrap_action = None,  # action taken at t + steps
         bootstrap_steps = None,   # certified failed dwell windows, 0 falls back to the censor tail
         bootstrap_critic = None,  # target critic for the shifted event pmf, defaults to self
+        bootstrap_event = None,   # event evaluated at bootstrap_state, defaults to event
         return_losses = False
     ):
         if self.condition_on_event:
@@ -500,7 +501,7 @@ class HazardCritic(Module):
 
             with torch.no_grad():
                 target_critic = default(bootstrap_critic, self)
-                target_logits = target_critic(bootstrap_state, bootstrap_action, event).logits
+                target_logits = target_critic(bootstrap_state, bootstrap_action, default(bootstrap_event, event)).logits
                 target_event_probs = shift_event_probs(hazard_logits_to_event_probs(target_logits), bootstrap_steps)
 
             observed = (reach_event_index >= 0) & (reach_event_index < horizon_cutoff)

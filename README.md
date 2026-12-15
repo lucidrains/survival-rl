@@ -162,12 +162,29 @@ $ uv run microduck_demo/serve.py videos/microduck_umaze_e2e/microduck_umaze_e2e.
 
 ### Stereo vision apartment navigation
 
-Train a stereo `VisionSimba` policy on a procedurally cluttered 6-room apartment with dynamic rigid-body obstacles and fail-on-first-collision hazard avoidance:
+End-to-end pure stereo `VisionSimba` (`4×24×24`, 2-step stereo history + 12-layer `ResidualNormedMLP`, zero LiDAR at inference) navigating a procedurally cluttered 6-room L-shaped apartment with dynamic rigid-body floor obstacles and fail-on-first-collision hazard avoidance. Trained with deep 24-layer `ResidualNormedMLP` reach `HazardCritic`s + 8-layer collision & fall `HazardCritic`s via `PolicyExtractor` (`88.9%` / 16-of-18 strict zero-collision cross-room reach, `0.0%` falls, `5.6%` collisions on unseen random clutter).
 
 <a href="./assets/microduck_apartment.mp4"><img src="./assets/microduck_apartment.webp" width="500px"></img></a>
 
+<img src="./assets/microduck_apartment_ui.png" width="760px"></img>
+
+<img src="./assets/microduck_apartment_gallery.png" width="760px"></img>
+
+Launch the interactive 3D MuJoCo WASM frontend with the bundled policy (click anywhere across rooms to set custom goals, queue waypoints, or drop litter live):
+
+```bash
+$ uv run microduck_apartment_demo/serve.py
+```
+
+Or train from scratch and serve (or run training and serving separately):
+
+```bash
+$ uv run microduck_apartment_demo/serve.py --train
+```
+
 ```bash
 $ uv run train_microduck_apartment.py
+$ uv run microduck_apartment_demo/serve.py videos/microduck_apartment/microduck_apartment.pt
 ```
 
 ## Citations
@@ -190,6 +207,16 @@ $ uv run train_microduck_apartment.py
     year    = {2026},
     note    = {19th European Workshop on Reinforcement Learning (EWRL), Oral},
     url     = {https://arxiv.org/abs/2605.31273}
+}
+```
+
+```bibtex
+@inproceedings{wang2025,
+    title     = {1000 Layer Networks for Self-Supervised {RL}: Scaling Depth Can Enable New Goal-Reaching Capabilities},
+    author    = {Kevin Wang and Ishaan Javali and Micha{\l} Bortkiewicz and Tomasz Trzcinski and Benjamin Eysenbach},
+    booktitle = {The Thirty-ninth Annual Conference on Neural Information Processing Systems},
+    year      = {2025},
+    url       = {https://openreview.net/forum?id=s0JVsx3bx1}
 }
 ```
 

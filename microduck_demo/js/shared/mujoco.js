@@ -1,6 +1,6 @@
-import { fetchBuffer } from '../util.js';
+import { fetchBuffer } from './util.js';
 
-// wasm loader
+// Shared MuJoCo 3.7 WASM loader & thin MjSim wrapper
 
 let modulePromise = null;
 
@@ -12,8 +12,6 @@ export function loadMuJoCo(base = new URL('../../vendor/mujoco/', import.meta.ur
   }
   return modulePromise;
 }
-
-// mjlite pointer ids
 
 const PTR = {
   qpos: 0, qvel: 1, ctrl: 2, sensordata: 3,
