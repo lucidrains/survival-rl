@@ -10,6 +10,13 @@ from survival_rl import (
     HazardCritic,
     HazardCriticCompetitive,
     compute_first_dwell_time,
+    first_event_bins,
+    hazard_log_survival,
+    hazard_logits_to_event_probs,
+    hazard_nll,
+    competitive_log_survival,
+    competitive_logits_to_event_probs,
+    competitive_hazard_nll,
     temporal_distance_loss,
     separation_loss,
     euclidean_reached
@@ -593,3 +600,105 @@ def test_bootstrap_event(critic_klass):
     assert not torch.allclose(loss_default, loss_rel)
     loss_rel.backward()
     assert any(p.grad is not None for p in critic.parameters())
+
+
+def test_first_event_bins_1d_2d_3d_onset_and_step_mask():
+    # 1D single-event trajectory
+    ep1 = torch.zeros(12)
+    ep1[6] = 1.
+    r1, c1 = first_event_bins(ep1, num_bins = 2, bin_width = 4)
+    assert r1.shape == (12,) and c1.shape == (12,)
+    assert r1[0].item() == 1 and c1[0].item() == 2
+    assert r1[11].item() == -1 and c1[11].item() == 0
+
+    # 2D multi-channel trajectory with onset_only
+    ep2 = torch.zeros(25, 2)
+    ep2[0:4, 0] = 1.
+    ep2[12:16, 0] = 1.
+    ep2[11, 1] = 1.
+    r2, c2 = first_event_bins(ep2, num_bins = 4, bin_width = 5, onset_only = False)
+    assert r2[0].tolist() == [0, 2] and c2[0].item() == 4
+    r2_on, _ = first_event_bins(ep2, num_bins = 4, bin_width = 5, onset_only = True)
+    assert r2_on[0].tolist() == [2, 2]
+
+    # 3D with step_mask right-censoring (early termination)
+    events = torch.zeros(2, 16, 2)
+    step_mask = torch.zeros(2, 16, dtype = torch.bool)
+    step_mask[0, :3] = True
+    events[0, 2, 0] = 1.
+    events[0, 10, 1] = 1.  # post-termination padding must be ignored
+    step_mask[1, :10] = True
+    events[1, 9, 1] = 1.
+
+    r3, c3 = first_event_bins(events, num_bins = 4, bin_width = 4, step_mask = step_mask)
+    assert r3[0].tolist() == [0, -1] and c3[0].tolist() == [1, 0]
+    assert r3[1].tolist() == [-1, 2] and c3[1].tolist() == [2, 3]
+
+
+@param('critic_klass', (HazardCritic, HazardCriticCompetitive))
+@param('has_actions', (True, False))
+def test_multi_event_and_state_only_hazard_critic(critic_klass, has_actions):
+    torch.manual_seed(0)
+    num_events, num_bins = 6, 4
+    extra = dict(zero_tail_logit = True) if critic_klass is HazardCriticCompetitive else dict()
+    critic = critic_klass(
+        dim = 16,
+        depth = 2,
+        dim_state = 8,
+        num_actions = 5 if has_actions else None,
+        num_events = num_events,
+        pred_time_bins = num_bins,
+        condition_on_event = False,
+        **extra
+    )
+
+    state = torch.randn(4, 8, requires_grad = True)
+    actions = torch.randn(4, 5) if has_actions else None
+
+    out = critic(state, actions)
+    assert out.logits.shape == (4, num_events, num_bins)
+    assert out.log_survival.shape == (4, num_events, num_bins)
+
+    vals = critic(state, actions, return_values = True)
+    assert vals.shape == (4, num_events)
+
+    reach = torch.tensor([
+        [0, 2, -1, 3, 1, -1],
+        [-1, -1, 0, 1, 2, 3],
+        [3, 1, 2, -1, 0, 1],
+        [-1, -1, -1, -1, -1, -1],
+    ])
+    cutoff = torch.tensor([4, 2, 4, 0])  # row 3 has cutoff 0 and must be excluded from mean
+
+    nll_none = critic(state, actions, reach_event_index = reach, horizon_cutoff = cutoff, reduction = 'none')
+    assert nll_none.shape == (4, num_events)
+    assert (nll_none[3] == 0.).all()
+
+    loss = critic(state, actions, reach_event_index = reach, horizon_cutoff = cutoff)
+    expected = nll_none[:3].mean()
+    assert torch.allclose(loss, expected, atol = 1e-6)
+
+    # functional parity on dim=-1 and transposed dim=-2
+
+    is_comp = critic_klass is HazardCriticCompetitive
+    fn_log_surv = (
+        competitive_log_survival(out.logits, zero_tail_logit = True)
+        if is_comp else hazard_log_survival(out.logits)
+    )
+    assert torch.allclose(out.log_survival, fn_log_surv, atol = 1e-6)
+
+    fn_nll = (
+        competitive_hazard_nll(out.logits.transpose(-1, -2), reach, cutoff, dim = -2, zero_tail_logit = True)
+        if is_comp else hazard_nll(out.logits.transpose(-1, -2), reach, cutoff, dim = -2)
+    )
+    assert torch.allclose(loss, fn_nll, atol = 1e-6)
+
+    probs = (
+        competitive_logits_to_event_probs(out.logits, zero_tail_logit = True)
+        if is_comp else hazard_logits_to_event_probs(out.logits)
+    )
+    assert probs.shape == (4, num_events, num_bins + 1)
+    assert torch.allclose(probs.sum(dim = -1), torch.ones(4, num_events), atol = 1e-5)
+
+    loss.backward()
+    assert state.grad is not None and torch.isfinite(state.grad).all()

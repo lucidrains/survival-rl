@@ -1,12 +1,15 @@
 from __future__ import annotations
 from math import log
+from typing import Literal
 
 import torch
+from torch import Tensor
 from torch.nn.functional import log_softmax
 from torch.nn import Module, Linear, SiLU
 
-from torch_einops_utils import batched_index_select
-from torch_einops_utils.shape import size
+import einx
+from einops import rearrange
+from torch_einops_utils import pad_right_at_dim, pad_right_ndim_to
 
 from x_mlps_pytorch import (
     MLP,
@@ -22,6 +25,8 @@ from survival_rl.extraction import (
 from survival_rl.survival_rl import (
     CriticOutput,
     CriticLosses,
+    reduce_nll,
+    resolve_horizon_cutoff,
     shift_event_probs,
     masked_mean,
     TemporalGeometry,
@@ -37,6 +42,56 @@ def exists(v):
 def default(v, d):
     return v if exists(v) else d
 
+def _with_tail_logit(logits: Tensor, dim: int = -1, zero_tail_logit: bool = False) -> Tensor:
+    return pad_right_at_dim(logits, 1, dim = dim) if zero_tail_logit else logits
+
+def competitive_log_survival(
+    logits: Tensor,
+    *,
+    dim: int = -1,
+    zero_tail_logit: bool = False
+) -> Tensor:
+    log_probs = log_softmax(_with_tail_logit(logits, dim = dim, zero_tail_logit = zero_tail_logit), dim = dim)
+    log_tail = log_probs.flip(dims = (dim,)).logcumsumexp(dim = dim).flip(dims = (dim,))
+    return log_tail.narrow(dim, 1, log_tail.shape[dim] - 1)
+
+def competitive_logits_to_event_probs(
+    logits: Tensor,
+    *,
+    dim: int = -1,
+    zero_tail_logit: bool = False
+) -> Tensor:
+    return _with_tail_logit(logits, dim = dim, zero_tail_logit = zero_tail_logit).softmax(dim = dim)
+
+def competitive_hazard_nll(
+    logits: Tensor,
+    reach_event_index: Tensor,
+    horizon_cutoff: Tensor | int | None = None,
+    *,
+    dim: int = -1,
+    zero_tail_logit: bool = False,
+    reduction: Literal['mean', 'sum', 'none'] = 'mean'
+) -> Tensor:
+    if dim != -1 and dim != logits.ndim - 1:
+        logits = logits.movedim(dim, -1)
+
+    full_logits = _with_tail_logit(logits, dim = -1, zero_tail_logit = zero_tail_logit)
+    num_time_bins = full_logits.shape[-1] - 1
+
+    log_probs = log_softmax(full_logits, dim = -1)
+    log_tail = log_probs.flip(dims = (-1,)).logcumsumexp(dim = -1).flip(dims = (-1,))
+
+    reach = torch.as_tensor(reach_event_index, device = logits.device, dtype = torch.long)
+    cutoff = resolve_horizon_cutoff(reach, horizon_cutoff, num_time_bins)
+
+    hit_loss = -einx.get_at('... [h], ... -> ...', log_probs, reach.clamp(min = 0, max = num_time_bins))
+    censored_loss = -einx.get_at('... [h], ... -> ...', log_tail, cutoff.clamp(min = 0, max = num_time_bins))
+
+    reached = (reach >= 0) & (reach < cutoff)
+    nll = torch.where(reached, hit_loss, censored_loss)
+
+    return reduce_nll(nll, cutoff > 0, reduction)
+
 # classes
 
 class HazardCriticCompetitive(Module):
@@ -46,8 +101,10 @@ class HazardCriticCompetitive(Module):
         dim,
         depth,
         dim_state,
-        num_actions,
         pred_time_bins,
+        num_actions = None,
+        num_events = 1,
+        zero_tail_logit = False,
         dim_action = None,
         dim_event = None,
         dim_event_encoded = None,
@@ -67,15 +124,23 @@ class HazardCriticCompetitive(Module):
     ):
         super().__init__()
 
+        assert num_events >= 1, 'num_events must be >= 1'
+
         self.actor_event_kwarg = actor_event_kwarg
         self.actor_signature_fn = actor_signature_fn
         self.condition_on_event = condition_on_event
         self.already_reached_fn = already_reached_fn
+        self.num_events = num_events
+        self.has_actions = exists(num_actions)
+        self.zero_tail_logit = bool(zero_tail_logit)
 
         temporal_geometry = temporal_geometry or time_loss_weight > 0. or separation_loss_weight > 0.
 
         if not condition_on_event and temporal_geometry:
             raise ValueError('temporal geometry requires an event-conditioned critic')
+
+        if num_events > 1 and temporal_geometry:
+            raise ValueError('temporal geometry requires num_events == 1')
 
         if not condition_on_event and exists(event_encoder):
             raise ValueError('event encoder requires an event-conditioned critic')
@@ -90,9 +155,14 @@ class HazardCriticCompetitive(Module):
 
         mlp_klass = AttnResidualNormedMLP if attn_residual else ResidualNormedMLP
 
-        dim_action = default(dim_action, dim // 2)
+        if self.has_actions:
+            dim_action = default(dim_action, dim // 2)
+            self.action_encoder = MLP(num_actions, dim_action, dim_action)
+        else:
+            dim_action = 0
+            self.action_encoder = None
 
-        self.action_encoder = MLP(num_actions, dim_action, dim_action)
+        num_out_bins = pred_time_bins if self.zero_tail_logit else (pred_time_bins + 1)
 
         # encode event / goal before film, rather than a linear projection
 
@@ -110,7 +180,7 @@ class HazardCriticCompetitive(Module):
                 dim_state = dim_state,
                 dim_action = dim_action,
                 dim_event = dim_event,
-                pred_time_bins = pred_time_bins + 1,
+                pred_time_bins = num_out_bins,
                 depth = depth,
                 goal_encoder = event_encoder
             )
@@ -133,7 +203,7 @@ class HazardCriticCompetitive(Module):
 
             self.mlp = mlp_klass(**mlp_kwargs)
 
-            self.pred_time_bins = Linear(dim, pred_time_bins + 1)
+            self.pred_time_bins = Linear(dim, num_events * num_out_bins)
 
         self.num_time_bins = pred_time_bins
 
@@ -168,7 +238,7 @@ class HazardCriticCompetitive(Module):
     def forward(
         self,
         state,
-        actions,
+        actions = None,
         event = None,
         reach_event_index = None, # -1 or >= horizon_cutoff treated as right-censored
         horizon_cutoff = None,
@@ -179,37 +249,39 @@ class HazardCriticCompetitive(Module):
         bootstrap_steps = None,   # certified failed dwell windows, 0 falls back to the censor tail
         bootstrap_critic = None,  # target critic for the shifted event pmf, defaults to self
         bootstrap_event = None,   # event evaluated at bootstrap_state, defaults to event
-        return_losses = False
+        return_losses = False,
+        reduction: Literal['mean', 'none'] = 'mean'
     ):
+        assert reduction in ('mean', 'none')
+
         if self.condition_on_event:
             assert exists(event), 'event must be passed to an event-conditioned hazard critic'
         else:
             event = None
 
-        horizon_cutoff = default(horizon_cutoff, self.num_time_bins)
-        batch = size(state, '[b] ...')
-        device = state.device
+        # encode actions (if conditioned), embed with deep mlp and predict bins
 
-        # encode actions, embed with deep mlp and predict bins
-
-        encoded_action = self.action_encoder(actions)
+        if self.has_actions:
+            assert exists(actions), 'actions must be passed when num_actions is set'
+            encoded_action = self.action_encoder(actions)
+            mlp_in = (state, encoded_action)
+        else:
+            encoded_action = None
+            mlp_in = state
 
         phi = psi = distance = None
 
         if self.temporal_geometry:
             time_bin_logits, phi, psi, distance, _ = self.temporal(state, encoded_action, event)
         else:
-            embed = self.mlp((state, encoded_action), cond = event) if self.condition_on_event else self.mlp((state, encoded_action))
+            embed = self.mlp(mlp_in, cond = event) if self.condition_on_event else self.mlp(mlp_in)
             time_bin_logits = self.pred_time_bins(embed)
+            if self.num_events > 1:
+                time_bin_logits = rearrange(time_bin_logits, '... (e h) -> ... e h', e = self.num_events)
 
         # competing bins - softmax makes the bins compete for a single unit of mass
 
-        log_probs = log_softmax(time_bin_logits, dim = -1)
-
-        # log_tail[..., i] = log P(T >= i), the final bucket folded into every earlier tail
-
-        log_tail = log_probs.flip(dims = (-1,)).logcumsumexp(dim = -1).flip(dims = (-1,))
-        log_survival = log_tail[..., 1:]
+        log_survival = competitive_log_survival(time_bin_logits, zero_tail_logit = self.zero_tail_logit)
 
         if not exists(already_reached):
             already_reached = self.goal_reached(state, event)
@@ -218,55 +290,65 @@ class HazardCriticCompetitive(Module):
 
         if return_values:
             value = -(log_survival + self.log_discounts).exp().sum(dim = -1)
-            return torch.where(already_reached, 0., value) if exists(already_reached) else value
+            if exists(already_reached):
+                return torch.where(pad_right_ndim_to(already_reached, value.ndim), 0., value)
+            return value
 
-        # if no reach event index given, return the raw logits alongside the log survival function
+        # no target -> return raw logits and log survival
 
         if not exists(reach_event_index):
             return CriticOutput(time_bin_logits, log_survival)
 
-        # uncensored - plain cross entropy on the observed event bin
+        reach_event_index = torch.as_tensor(reach_event_index, device = time_bin_logits.device, dtype = torch.long)
+        cutoff = resolve_horizon_cutoff(reach_event_index, horizon_cutoff, self.num_time_bins)
 
-        hit_bin = reach_event_index.clamp(min = 0, max = self.num_time_bins)
-        hit_loss = -batched_index_select(log_probs, hit_bin)
+        already_reached = (
+            pad_right_ndim_to(already_reached, reach_event_index.ndim).expand_as(reach_event_index)
+            if exists(already_reached)
+            else torch.zeros_like(reach_event_index, dtype = torch.bool)
+        )
 
-        # right censored - cross entropy against all bins at or past the cutoff, including the final bucket
-        # when censoring always happens at the horizon, this reduces to the final bucket cross entropy
-
-        tail_bin = torch.as_tensor(horizon_cutoff, device = device).clamp(min = 0, max = self.num_time_bins)
-        tail_bin = tail_bin.expand(batch)
-        censored_loss = -batched_index_select(log_tail, tail_bin)
-
-        reached_event = (reach_event_index >= 0) & (reach_event_index < horizon_cutoff)
-
-        if not exists(already_reached):
-            already_reached = self.goal_reached(state, event)
-
-        if not exists(already_reached):
-            already_reached = torch.zeros_like(reach_event_index, dtype = torch.bool)
+        nll = competitive_hazard_nll(
+            time_bin_logits,
+            reach_event_index,
+            cutoff,
+            zero_tail_logit = self.zero_tail_logit,
+            reduction = 'none'
+        )
 
         # optional bellman bootstrap on censored transitions
 
         if exists(bootstrap_steps):
-            assert exists(bootstrap_state) and exists(bootstrap_action)
+            assert exists(bootstrap_state) and (not self.has_actions or exists(bootstrap_action))
 
             with torch.no_grad():
                 target_critic = default(bootstrap_critic, self)
                 target_logits = target_critic(bootstrap_state, bootstrap_action, default(bootstrap_event, event)).logits
-                target_event_probs = shift_event_probs(target_logits.softmax(dim = -1), bootstrap_steps)
+                b_steps = pad_right_ndim_to(torch.as_tensor(bootstrap_steps, device = time_bin_logits.device), reach_event_index.ndim)
+                target_event_probs = shift_event_probs(
+                    competitive_logits_to_event_probs(target_logits, zero_tail_logit = target_critic.zero_tail_logit),
+                    b_steps
+                )
 
-            boot_loss = -(target_event_probs * log_probs).sum(dim = -1)
-            censored_loss = torch.where(bootstrap_steps > 0, boot_loss, censored_loss)
+            full_logits = _with_tail_logit(time_bin_logits, dim = -1, zero_tail_logit = self.zero_tail_logit)
+            boot_loss = -(target_event_probs * log_softmax(full_logits, dim = -1)).sum(dim = -1)
 
-        hazard_loss = torch.where(reached_event, hit_loss, censored_loss)
-        hazard_loss = masked_mean(hazard_loss, ~already_reached)
+            observed = (reach_event_index >= 0) & (reach_event_index < cutoff)
+            nll = torch.where(~observed & (b_steps > 0), boot_loss, nll)
+
+        valid = ~already_reached & (cutoff > 0)
+
+        if reduction == 'none':
+            return torch.where(valid, nll, 0.)
+
+        hazard_loss = masked_mean(nll, valid)
 
         loss_time = temporal_distance_loss(
-            distance, reach_event_index, horizon_cutoff, self.kappa, already_reached = already_reached
+            distance, reach_event_index, cutoff, self.kappa, already_reached = already_reached
         ) if self.has_time_loss else hazard_loss.new_zeros(())
 
         loss_separation = separation_loss(
-            phi, psi, event, reach_event_index, horizon_cutoff,
+            phi, psi, event, reach_event_index, cutoff,
             self.kappa, self.num_time_bins, self.separation_goal_eps, self.separation_goal_dim,
             already_reached = already_reached
         ) if self.has_separation_loss else hazard_loss.new_zeros(())
